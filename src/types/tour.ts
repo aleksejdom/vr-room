@@ -1,6 +1,5 @@
 export type HotspotType = "scene_link" | "info_text" | "url_link" | "image" | "video" | "room_label";
 
-export type PlanType = "free" | "starter" | "pro" | "agency";
 export type TourStatus = "draft" | "published" | "archived";
 
 interface BaseHotspot {
@@ -77,7 +76,7 @@ export interface PanoramaImage {
   sceneId: string;
   storageKey: string;
   url: string;
-  thumbnailUrl: string | null;
+  thumbnailUrl: string;
   width: number | null;
   height: number | null;
   fileSize: number | null;
@@ -100,8 +99,6 @@ export interface Scene {
 }
 
 export interface EmbedSettings {
-  id: string;
-  tourId: string;
   defaultWidth: string;
   defaultHeight: string;
   showControls: boolean;
@@ -109,15 +106,6 @@ export interface EmbedSettings {
   showFullscreen: boolean;
   autoRotate: boolean;
   autoRotateSpeed: number;
-  gyroEnabled: boolean;
-}
-
-export interface BrandingSettings {
-  id: string;
-  orgId: string | null;
-  logoUrl: string | null;
-  primaryColor: string;
-  showPoweredBy: boolean;
 }
 
 export interface Tour {
@@ -127,20 +115,19 @@ export interface Tour {
   slug: string;
   status: TourStatus;
   startSceneId: string | null;
-  password: string | null;
-  publishedAt: string | null;
-  createdAt: string;
-  updatedAt: string;
   scenes: Scene[];
-  embedSettings: EmbedSettings | null;
+  embedSettings: EmbedSettings;
 }
 
-export interface Project {
+/** Auf der öffentlichen Seite haben alle Szenen ein Bild */
+export type PublicScene = Omit<Scene, "tourId" | "ambientAudio" | "panoramaImage"> & {
+  panoramaImage: { url: string; thumbnailUrl: string };
+};
+
+export interface PublicTour {
   id: string;
   name: string;
-  description: string | null;
-  ownerId: string;
-  createdAt: string;
-  updatedAt: string;
-  tours?: Tour[];
+  slug: string;
+  startSceneId: string | null;
+  scenes: PublicScene[];
 }

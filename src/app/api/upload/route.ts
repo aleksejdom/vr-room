@@ -1,9 +1,9 @@
-import { auth } from "@/lib/auth";
-import { r2 } from "@/lib/r2";
 import { PutObjectCommand } from "@aws-sdk/client-s3";
-import { NextResponse } from "next/server";
 import { nanoid } from "nanoid";
+import { NextResponse } from "next/server";
 import sharp from "sharp";
+import { r2 } from "@/lib/r2";
+import { findOwnedScene, getUserId } from "@/lib/server/access";
 
 const ALLOWED_TYPES = ["image/jpeg", "image/png", "image/webp"];
 const MAX_SIZE = 30 * 1024 * 1024;
@@ -17,87 +17,101 @@ const JPEG_QUALITY = 80;
 // 30-MB-Uploads sind auth-geschützt; großzügiges Limit statt Default (268 MP)
 const MAX_INPUT_PIXELS = 512 * 1024 * 1024;
 
-export async function POST(req: Request) {
-  const session = await auth();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
+const THUMBNAIL_WIDTH = 1600;
+const HOTSPOT_IMAGE_WIDTH = 2000;
 
-  const formData = await req.formData();
-  const file = formData.get("file") as File | null;
-  const sceneId = formData.get("sceneId") as string | null;
+const fail = (error: string, status = 400) => NextResponse.json({ error }, { status });
 
-  if (!file || !sceneId) {
-    return NextResponse.json({ error: "Fehlende Parameter" }, { status: 400 });
-  }
-
-  if (!ALLOWED_TYPES.includes(file.type)) {
-    return NextResponse.json(
-      { error: "Dateityp nicht erlaubt. Nur JPG, PNG, WebP." },
-      { status: 400 }
-    );
-  }
-
-  if (file.size > MAX_SIZE) {
-    return NextResponse.json(
-      { error: "Datei zu groß. Maximum: 30 MB." },
-      { status: 400 }
-    );
-  }
-
-  let buffer = Buffer.from(await file.arrayBuffer());
-  let contentType = file.type;
-  let ext = file.name.split(".").pop()?.toLowerCase() ?? "jpg";
-  let width: number | null = null;
-  let height: number | null = null;
-
-  try {
-    const image = sharp(buffer, { limitInputPixels: MAX_INPUT_PIXELS }).rotate();
-    const meta = await image.metadata();
-    width = meta.width ?? null;
-    height = meta.height ?? null;
-
-    const needsRecompress =
-      (meta.width ?? 0) > MAX_WIDTH ||
-      file.type !== "image/jpeg" ||
-      file.size > RECOMPRESS_THRESHOLD;
-
-    if (needsRecompress) {
-      buffer = Buffer.from(
-        await image
-          .resize({ width: MAX_WIDTH, withoutEnlargement: true })
-          // XMP-/GPano-Daten erhalten — PSV braucht sie für Teilpanoramen
-          .keepMetadata()
-          .jpeg({ quality: JPEG_QUALITY, mozjpeg: true })
-          .toBuffer()
-      );
-      const outMeta = await sharp(buffer).metadata();
-      width = outMeta.width ?? width;
-      height = outMeta.height ?? height;
-      contentType = "image/jpeg";
-      ext = "jpg";
-    }
-  } catch {
-    // Bild nicht dekodierbar (z. B. exotisches Format) → Original speichern
-  }
-
-  const key = `panoramas/${session.user.id}/${sceneId}/${nanoid()}.${ext}`;
-
+async function store(key: string, body: Buffer) {
   await r2.send(
     new PutObjectCommand({
       Bucket: process.env.MINIO_BUCKET_NAME!,
       Key: key,
-      Body: buffer,
-      ContentType: contentType,
-      ContentLength: buffer.length,
+      Body: body,
+      ContentType: "image/jpeg",
+      ContentLength: body.length,
     })
   );
+}
 
-  return NextResponse.json({
-    key,
-    url: `/api/media/${key}`,
-    width,
-    height,
-    fileSize: buffer.length,
-  });
+export async function POST(req: Request) {
+  const userId = await getUserId();
+  if (!userId) return fail("Bitte melde dich erneut an.", 401);
+
+  const formData = await req.formData().catch(() => null);
+  const file = formData?.get("file");
+  const sceneId = formData?.get("sceneId");
+  const kind = formData?.get("kind") === "image" ? "image" : "panorama";
+
+  if (!(file instanceof File) || typeof sceneId !== "string") return fail("Fehlende Angaben.");
+  if (!ALLOWED_TYPES.includes(file.type)) return fail("Bitte ein JPG, PNG oder WebP wählen.");
+  if (file.size > MAX_SIZE) return fail("Die Datei ist größer als 30 MB.");
+  if (!(await findOwnedScene(sceneId, userId))) return fail("Szene nicht gefunden.", 404);
+
+  const input = Buffer.from(await file.arrayBuffer());
+  const image = () => sharp(input, { limitInputPixels: MAX_INPUT_PIXELS }).rotate();
+  const resized = (width: number, quality: number) =>
+    image().resize({ width, withoutEnlargement: true }).jpeg({ quality, mozjpeg: true });
+  const prefix = `panoramas/${userId}/${sceneId}`;
+
+  try {
+    if (kind === "image") {
+      const { data, info } = await resized(HOTSPOT_IMAGE_WIDTH, JPEG_QUALITY).toBuffer({
+        resolveWithObject: true,
+      });
+      const key = `${prefix}/img-${nanoid()}.jpg`;
+      await store(key, data);
+      return NextResponse.json({
+        key,
+        url: `/api/media/${key}`,
+        width: info.width,
+        height: info.height,
+        fileSize: data.length,
+      });
+    }
+
+    const meta = await image().metadata();
+    const needsRecompress =
+      (meta.width ?? 0) > MAX_WIDTH ||
+      (meta.orientation ?? 1) !== 1 ||
+      file.type !== "image/jpeg" ||
+      meta.format !== "jpeg" ||
+      file.size > RECOMPRESS_THRESHOLD;
+
+    let panorama = input;
+    let { width, height } = meta;
+    if (needsRecompress) {
+      const out = await image()
+        .resize({ width: MAX_WIDTH, withoutEnlargement: true })
+        // XMP-/GPano-Daten erhalten — PSV braucht sie für Teilpanoramen
+        .keepMetadata()
+        .jpeg({ quality: JPEG_QUALITY, mozjpeg: true })
+        .toBuffer({ resolveWithObject: true });
+      panorama = out.data;
+      ({ width, height } = out.info);
+    }
+
+    // Kleine Vorschau für Listen und als Platzhalter, während das Original lädt
+    const thumbnail = await resized(THUMBNAIL_WIDTH, 70).toBuffer();
+    const id = nanoid();
+    const key = `${prefix}/${id}.jpg`;
+    const thumbnailKey = `${prefix}/${id}-thumb.jpg`;
+    await Promise.all([store(key, panorama), store(thumbnailKey, thumbnail)]);
+
+    return NextResponse.json({
+      key,
+      thumbnailKey,
+      url: `/api/media/${key}`,
+      thumbnailUrl: `/api/media/${thumbnailKey}`,
+      width: width ?? 0,
+      height: height ?? 0,
+      fileSize: panorama.length,
+    });
+  } catch (err) {
+    console.error("[upload] failed:", err);
+    const unreadable = err instanceof Error && /unsupported|corrupt|premature|Input|VipsJpeg/i.test(err.message);
+    return unreadable
+      ? fail("Das Bild lässt sich nicht lesen. Exportiere es neu als JPG und versuche es noch einmal.")
+      : fail("Speichern fehlgeschlagen. Bitte versuche es gleich noch einmal.", 502);
+  }
 }

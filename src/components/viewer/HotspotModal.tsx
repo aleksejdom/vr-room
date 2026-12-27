@@ -1,140 +1,140 @@
 "use client";
 
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import type { Hotspot, InfoTextHotspot, UrlLinkHotspot, VideoHotspot, ImageHotspot } from "@/types/tour";
 import { ExternalLink } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { buttonVariants } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { getVideoEmbedUrl, safeHttpUrl, safeImageUrl } from "@/lib/url";
+import { cn } from "@/lib/utils";
+import type { Hotspot } from "@/types/tour";
 
-interface HotspotModalProps {
-  hotspot: Hotspot | null;
-  onClose: () => void;
-  onNavigate?: (sceneId: string) => void;
-}
-
-export function HotspotModal({ hotspot, onClose, onNavigate }: HotspotModalProps) {
-  if (!hotspot) return null;
-
-  if (hotspot.type === "scene_link") {
-    onNavigate?.(hotspot.content.targetSceneId);
-    onClose();
-    return null;
-  }
-
+/** Inhalt eines Hotspots. Übergänge und Raumschilder öffnen kein Fenster. */
+export function HotspotModal({ hotspot, onClose }: { hotspot: Hotspot | null; onClose: () => void }) {
   return (
-    <Dialog open={!!hotspot} onOpenChange={onClose}>
-      <DialogContent className="max-w-lg">
-        {hotspot.type === "info_text" && (
-          <InfoTextContent hotspot={hotspot as InfoTextHotspot} />
-        )}
-        {hotspot.type === "url_link" && (
-          <UrlLinkContent hotspot={hotspot as UrlLinkHotspot} onClose={onClose} />
-        )}
-        {hotspot.type === "video" && (
-          <VideoContent hotspot={hotspot as VideoHotspot} />
-        )}
-        {hotspot.type === "image" && (
-          <ImageContent hotspot={hotspot as ImageHotspot} />
-        )}
-      </DialogContent>
+    <Dialog open={!!hotspot} onOpenChange={(open) => !open && onClose()}>
+      {hotspot && (
+        <DialogContent
+          className={cn(
+            "max-h-[calc(100dvh-2rem)] overflow-y-auto",
+            hotspot.type === "video" || hotspot.type === "image" ? "sm:max-w-3xl" : "sm:max-w-lg"
+          )}
+        >
+          <HotspotContent hotspot={hotspot} />
+        </DialogContent>
+      )}
     </Dialog>
   );
 }
 
-function InfoTextContent({ hotspot }: { hotspot: InfoTextHotspot }) {
+function Title({ children }: { children: string }) {
   return (
-    <>
-      <DialogHeader>
-        <DialogTitle>{hotspot.content.title}</DialogTitle>
-      </DialogHeader>
-      {hotspot.content.imageUrl && (
-        <img
-          src={hotspot.content.imageUrl}
-          alt={hotspot.content.title}
-          className="w-full rounded-lg object-cover max-h-48"
-        />
-      )}
-      {hotspot.content.description && (
-        <p className="text-sm text-muted-foreground whitespace-pre-wrap">
-          {hotspot.content.description}
-        </p>
-      )}
-    </>
+    <DialogHeader>
+      <DialogTitle className="pr-8 text-pretty">{children}</DialogTitle>
+    </DialogHeader>
   );
 }
 
-function UrlLinkContent({ hotspot, onClose }: { hotspot: UrlLinkHotspot; onClose: () => void }) {
-  return (
-    <>
-      <DialogHeader>
-        <DialogTitle>{hotspot.label ?? "Externer Link"}</DialogTitle>
-      </DialogHeader>
-      <p className="text-sm text-muted-foreground break-all">{hotspot.content.url}</p>
-      <Button
-        onClick={() => {
-          window.open(hotspot.content.url, hotspot.content.openInNewTab ? "_blank" : "_self");
-          onClose();
-        }}
-      >
-        <ExternalLink className="mr-2 h-4 w-4" />
-        Link öffnen
-      </Button>
-    </>
-  );
-}
+function HotspotContent({ hotspot }: { hotspot: Hotspot }) {
+  switch (hotspot.type) {
+    case "info_text": {
+      const { title, description, imageUrl } = hotspot.content;
+      const src = safeImageUrl(imageUrl);
+      return (
+        <>
+          <Title>{title || hotspot.label || "Info"}</Title>
+          {src && (
+            // eslint-disable-next-line @next/next/no-img-element -- auch fremde Bild-URLs
+            <img src={src} alt="" className="max-h-80 w-full rounded-lg object-cover" />
+          )}
+          {description && (
+            <DialogDescription className="text-base leading-relaxed whitespace-pre-wrap text-foreground">
+              {description}
+            </DialogDescription>
+          )}
+        </>
+      );
+    }
 
-function VideoContent({ hotspot }: { hotspot: VideoHotspot }) {
-  const embedUrl = getVideoEmbedUrl(hotspot.content.videoUrl);
-  return (
-    <>
-      <DialogHeader>
-        <DialogTitle>{hotspot.label ?? "Video"}</DialogTitle>
-      </DialogHeader>
-      {embedUrl ? (
-        <div className="aspect-video">
-          <iframe
-            src={embedUrl}
-            className="w-full h-full rounded-lg"
-            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-            allowFullScreen
-          />
-        </div>
-      ) : (
-        <video src={hotspot.content.videoUrl} controls className="w-full rounded-lg" />
-      )}
-    </>
-  );
-}
+    case "url_link": {
+      const href = safeHttpUrl(hotspot.content.url);
+      return (
+        <>
+          <Title>{hotspot.label || "Weitere Informationen"}</Title>
+          {href ? (
+            <>
+              <DialogDescription className="break-all">{new URL(href).hostname}</DialogDescription>
+              <a
+                href={href}
+                target={hotspot.content.openInNewTab === false ? "_top" : "_blank"}
+                rel="noopener noreferrer"
+                className={buttonVariants()}
+              >
+                <ExternalLink />
+                Website öffnen
+              </a>
+            </>
+          ) : (
+            <DialogDescription>Dieser Link ist noch nicht eingerichtet.</DialogDescription>
+          )}
+        </>
+      );
+    }
 
-function ImageContent({ hotspot }: { hotspot: ImageHotspot }) {
-  return (
-    <>
-      <DialogHeader>
-        <DialogTitle>{hotspot.label ?? "Bilder"}</DialogTitle>
-      </DialogHeader>
-      <div className="grid gap-2">
-        {hotspot.content.images.map((img, i) => (
-          <figure key={i}>
-            <img
-              src={img.url}
-              alt={img.caption ?? ""}
-              className="w-full rounded-lg object-cover"
+    case "video": {
+      const { videoUrl, autoplay } = hotspot.content;
+      const embedUrl = getVideoEmbedUrl(videoUrl, autoplay);
+      const src = safeHttpUrl(videoUrl);
+      return (
+        <>
+          <Title>{hotspot.label || "Video"}</Title>
+          {embedUrl ? (
+            <iframe
+              src={embedUrl}
+              title={hotspot.label || "Video"}
+              className="aspect-video w-full rounded-lg"
+              allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+              allowFullScreen
             />
-            {img.caption && (
-              <figcaption className="text-xs text-muted-foreground mt-1 text-center">
-                {img.caption}
-              </figcaption>
-            )}
-          </figure>
-        ))}
-      </div>
-    </>
-  );
-}
+          ) : src ? (
+            <video src={src} controls autoPlay={autoplay} className="w-full rounded-lg" />
+          ) : (
+            <DialogDescription>Dieses Video ist noch nicht eingerichtet.</DialogDescription>
+          )}
+        </>
+      );
+    }
 
-function getVideoEmbedUrl(url: string): string | null {
-  const yt = url.match(/(?:youtube\.com\/watch\?v=|youtu\.be\/)([a-zA-Z0-9_-]+)/);
-  if (yt) return `https://www.youtube.com/embed/${yt[1]}`;
-  const vm = url.match(/vimeo\.com\/(\d+)/);
-  if (vm) return `https://player.vimeo.com/video/${vm[1]}`;
-  return null;
+    case "image":
+      return (
+        <>
+          <Title>{hotspot.label || "Bilder"}</Title>
+          {hotspot.content.images.length === 0 && (
+            <DialogDescription>Hier sind noch keine Bilder hinterlegt.</DialogDescription>
+          )}
+          <div className="grid gap-4">
+            {hotspot.content.images.map((img, i) => (
+              <figure key={i}>
+                {/* eslint-disable-next-line @next/next/no-img-element -- auch fremde Bild-URLs */}
+                <img
+                  src={safeImageUrl(img.url) ?? undefined}
+                  alt={img.caption ?? ""}
+                  className="max-h-[70dvh] w-full rounded-lg object-contain"
+                />
+                {img.caption && (
+                  <figcaption className="mt-2 text-sm text-muted-foreground">{img.caption}</figcaption>
+                )}
+              </figure>
+            ))}
+          </div>
+        </>
+      );
+
+    default:
+      return null;
+  }
 }

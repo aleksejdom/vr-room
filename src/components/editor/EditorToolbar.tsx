@@ -1,179 +1,176 @@
 "use client";
 
 import { useState } from "react";
-import { useEditorStore, useActiveScene } from "@/store/editorStore";
-import { saveHotspots, publishTour, unpublishTour, setStartScene } from "@/lib/actions/tours";
-import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
+import Link from "next/link";
+import {
+  ArrowLeft,
+  Check,
+  CloudOff,
+  Copy,
+  EyeOff,
+  Loader2,
+  MoreVertical,
+  Play,
+} from "lucide-react";
+import { toast } from "sonner";
+import { Button, buttonVariants } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import {
-  Globe,
-  EyeOff,
-  ChevronDown,
-  Save,
-  Loader2,
-  ArrowLeft,
-  Star,
-  Copy,
-  ExternalLink,
-} from "lucide-react";
-import Link from "next/link";
-import { toast } from "sonner";
+import { setTourPublished, updateTourName } from "@/lib/actions/tours";
+import { copyText } from "@/lib/clipboard";
+import { cn } from "@/lib/utils";
+import { useEditorStore } from "@/store/editorStore";
 
-export function EditorToolbar() {
-  const { tour, isDirty, isSaving, setIsSaving, markSaved } = useEditorStore();
-  const activeScene = useActiveScene();
-  const [isPublishing, setIsPublishing] = useState(false);
+export function EditorToolbar({ flush }: { flush: () => Promise<void> }) {
+  const tour = useEditorStore((s) => s.tour)!;
+  const { patchTour, setPanel } = useEditorStore.getState();
+  const [publishing, setPublishing] = useState(false);
+  const isPublished = tour.status === "published";
 
-  if (!tour) return null;
+  const rename = async (input: HTMLInputElement) => {
+    const name = input.value.trim();
+    if (!name || name === tour.name) {
+      input.value = tour.name;
+      return;
+    }
+    const previous = tour.name;
+    patchTour({ name });
+    const result = await updateTourName(tour.id, name).catch(() => ({
+      error: "Verbindung unterbrochen.",
+    }));
+    if ("error" in result) {
+      patchTour({ name: previous });
+      input.value = previous;
+      toast.error("Name nicht gespeichert", { description: result.error });
+    } else {
+      patchTour({ slug: result.slug });
+    }
+  };
 
-  const handleSave = async () => {
-    setIsSaving(true);
+  const setPublished = async (published: boolean) => {
+    setPublishing(true);
     try {
-      // Save hotspots for ALL scenes in parallel
-      const results = await Promise.all(
-        tour.scenes.map((s) => saveHotspots(s.id, s.hotspots))
-      );
-      const failed = results.find((r) => r && "error" in r && r.error);
-      if (failed && "error" in failed) {
-        toast.error(failed.error ?? "Fehler beim Speichern");
+      await flush();
+      const result = await setTourPublished(tour.id, published);
+      if ("error" in result) {
+        toast.error(published ? "Noch nicht veröffentlicht" : "Nicht zurückgezogen", {
+          description: result.error,
+        });
         return;
       }
-      markSaved();
-      toast.success("Gespeichert");
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Fehler beim Speichern";
-      toast.error(msg);
-    } finally {
-      setIsSaving(false);
-    }
-  };
-
-  const handlePublish = async () => {
-    setIsPublishing(true);
-    try {
-      if (tour.status === "published") {
-        await unpublishTour(tour.id);
-        toast.success("Tour zurückgezogen");
+      patchTour({ status: published ? "published" : "draft" });
+      if (published) {
+        setPanel("share");
+        toast.success("Tour veröffentlicht", {
+          action: { label: "Link kopieren", onClick: copyLink },
+        });
       } else {
-        await publishTour(tour.id);
-        toast.success("Tour veröffentlicht!");
+        toast.success("Tour zurückgezogen. Link und Einbettung zeigen sie nicht mehr.");
       }
     } catch {
-      toast.error("Fehler");
+      toast.error("Verbindung unterbrochen. Bitte versuche es noch einmal.");
     } finally {
-      setIsPublishing(false);
+      setPublishing(false);
     }
   };
 
-  const handleSetStartScene = async () => {
-    if (!activeScene) return;
-    await setStartScene(tour.id, activeScene.id);
-    toast.success("Startszene gesetzt");
-  };
-
-  const shareUrl = `${typeof window !== "undefined" ? window.location.origin : ""}/tour/${tour.slug}`;
+  const copyLink = () => copyText(`${window.location.origin}/tour/${tour.slug}`, "Link kopiert");
 
   return (
-    <header className="h-12 border-b bg-background flex items-center px-3 gap-3 z-10">
+    <header className="flex h-14 shrink-0 items-center gap-1 border-b bg-card px-2 sm:gap-2 sm:px-3">
       <Link
         href="/dashboard"
-        className="inline-flex items-center gap-1 h-7 px-2 text-xs rounded-lg hover:bg-muted transition-colors text-muted-foreground hover:text-foreground"
+        aria-label="Zurück zu den Projekten"
+        className={buttonVariants({ variant: "ghost", size: "icon" })}
       >
-        <ArrowLeft className="h-3 w-3" />
-        Dashboard
+        <ArrowLeft />
       </Link>
 
-      <div className="h-4 w-px bg-border" />
+      <input
+        key={tour.name}
+        defaultValue={tour.name}
+        aria-label="Name der Tour"
+        maxLength={100}
+        onBlur={(e) => rename(e.currentTarget)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") e.currentTarget.blur();
+          if (e.key === "Escape") {
+            e.currentTarget.value = tour.name;
+            e.currentTarget.blur();
+          }
+        }}
+        className="h-9 min-w-0 flex-1 truncate rounded-md border border-transparent bg-transparent px-2 text-base font-semibold outline-none hover:border-input focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 sm:max-w-80"
+      />
+      <SaveIndicator onRetry={flush} />
+      <div className="hidden flex-1 sm:block" />
 
-      <h1 className="text-sm font-medium truncate max-w-48">{tour.name}</h1>
-
-      <Badge
-        variant={tour.status === "published" ? "default" : "secondary"}
-        className="text-[10px] h-5"
+      <a
+        href={`/tour/${tour.slug}`}
+        target="_blank"
+        rel="noopener"
+        onClick={() => void flush()}
+        className={cn(buttonVariants({ variant: "outline" }), "max-sm:size-10 max-sm:px-0")}
       >
-        {tour.status === "published" ? "Veröffentlicht" : "Entwurf"}
-      </Badge>
+        <Play />
+        <span className="max-sm:sr-only">{isPublished ? "Ansehen" : "Vorschau"}</span>
+      </a>
 
-      <div className="flex-1" />
-
-      {isDirty && (
-        <span className="text-[11px] text-muted-foreground">Ungespeicherte Änderungen</span>
-      )}
-
-      <Button
-        variant="outline"
-        size="sm"
-        className="h-7 text-xs gap-1"
-        onClick={handleSave}
-        disabled={isSaving || !isDirty}
-      >
-        {isSaving ? <Loader2 className="h-3 w-3 animate-spin" /> : <Save className="h-3 w-3" />}
-        Speichern
-      </Button>
-
-      <DropdownMenu>
-        <DropdownMenuTrigger
-          disabled={isPublishing}
-          className="inline-flex items-center gap-1 h-7 px-2.5 text-xs rounded-lg bg-primary text-primary-foreground hover:bg-primary/80 disabled:opacity-50 disabled:pointer-events-none transition-colors"
-        >
-          {isPublishing ? (
-            <Loader2 className="h-3 w-3 animate-spin" />
-          ) : (
-            <Globe className="h-3 w-3" />
-          )}
-          {tour.status === "published" ? "Veröffentlicht" : "Veröffentlichen"}
-          <ChevronDown className="h-3 w-3" />
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="text-sm">
-          <DropdownMenuItem onClick={handlePublish}>
-            {tour.status === "published" ? (
-              <>
-                <EyeOff className="h-3.5 w-3.5 mr-2" />
-                Zurückziehen
-              </>
+      {isPublished ? (
+        <DropdownMenu>
+          <DropdownMenuTrigger
+            disabled={publishing}
+            className={cn(buttonVariants({ variant: "secondary" }), "max-sm:px-2.5")}
+          >
+            {publishing ? (
+              <Loader2 className="animate-spin" />
             ) : (
-              <>
-                <Globe className="h-3.5 w-3.5 mr-2" />
-                Jetzt veröffentlichen
-              </>
+              <span className="size-2.5 rounded-full border border-ink/50 bg-level" />
             )}
-          </DropdownMenuItem>
-
-          {tour.status === "published" && (
-            <>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                onClick={() => {
-                  navigator.clipboard.writeText(shareUrl);
-                  toast.success("Link kopiert!");
-                }}
-              >
-                <Copy className="h-3.5 w-3.5 mr-2" />
-                Link kopieren
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                onClick={() => window.open(shareUrl, "_blank", "noopener,noreferrer")}
-              >
-                <ExternalLink className="h-3.5 w-3.5 mr-2" />
-                Tour öffnen
-              </DropdownMenuItem>
-            </>
-          )}
-
-          <DropdownMenuSeparator />
-          <DropdownMenuItem onClick={handleSetStartScene} disabled={!activeScene}>
-            <Star className="h-3.5 w-3.5 mr-2" />
-            Diese Szene als Start setzen
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
+            <span className="max-sm:sr-only">Öffentlich</span>
+            <MoreVertical className="text-muted-foreground" />
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-52">
+            <DropdownMenuItem onClick={copyLink}>
+              <Copy />
+              Link kopieren
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => setPublished(false)}>
+              <EyeOff />
+              Zurückziehen
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      ) : (
+        <Button onClick={() => setPublished(true)} disabled={publishing} className="max-sm:px-3">
+          {publishing && <Loader2 className="animate-spin" />}
+          Veröffentlichen
+        </Button>
+      )}
     </header>
+  );
+}
+
+function SaveIndicator({ onRetry }: { onRetry: () => void }) {
+  const status = useEditorStore((s) => s.saveStatus);
+  const isDirty = useEditorStore((s) => Object.keys(s.dirtyScenes).length > 0);
+
+  if (status === "error") {
+    return (
+      <Button variant="destructive" size="sm" onClick={onRetry}>
+        <CloudOff />
+        <span className="max-sm:sr-only">Nicht gespeichert.</span> Wiederholen
+      </Button>
+    );
+  }
+  const saving = status === "saving" || isDirty;
+  return (
+    <span role="status" className="flex items-center gap-1.5 px-1 text-sm text-muted-foreground">
+      {saving ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />}
+      <span className="max-md:sr-only">{saving ? "Speichert" : "Gespeichert"}</span>
+    </span>
   );
 }
