@@ -1,105 +1,59 @@
-import { db } from "@/lib/db";
-import { tours } from "@/lib/db/schema";
-import { eq } from "drizzle-orm";
+import type { Metadata } from "next";
+import { headers } from "next/headers";
 import { notFound } from "next/navigation";
 import { preload } from "react-dom";
-import type { Metadata } from "next";
 import { PublicTourViewer } from "@/components/viewer/PublicTourViewer";
-import type { Hotspot } from "@/types/tour";
+import { getPublicTour } from "@/lib/server/tours";
+import { pluralize } from "@/lib/utils";
 
 // Immer frisch rendern: DB-Queries sind für den Router unsichtbar, sonst
 // würde die Seite in Produktion gecacht und gespeicherte Startansichten,
 // Hotspots etc. erst nach einem Redeploy sichtbar.
 export const dynamic = "force-dynamic";
 
-interface Props {
-  params: Promise<{ slug: string }>;
-}
-
-export async function generateMetadata({ params }: Props): Promise<Metadata> {
+export async function generateMetadata({ params }: PageProps<"/tour/[slug]">): Promise<Metadata> {
   const { slug } = await params;
-  const tour = await db.query.tours.findFirst({
-    where: eq(tours.slug, slug),
-    columns: { name: true, status: true },
-  });
-  if (!tour || tour.status !== "published") return { title: "Tour nicht gefunden" };
-  return { title: `${tour.name} – VR-Rooms by Domowets` };
-}
+  const result = await getPublicTour(slug);
+  if (!result) return { title: "Rundgang nicht gefunden" };
 
-async function getTourBySlug(slug: string) {
-  return db.query.tours.findFirst({
-    where: eq(tours.slug, slug),
-    with: {
-      scenes: {
-        with: {
-          panoramaImage: true,
-          hotspots: { orderBy: (h, { asc }) => [asc(h.order)] },
-        },
-        orderBy: (s, { asc }) => [asc(s.order)],
-      },
-      embedSettings: true,
+  const { tour, isPreview } = result;
+  if (isPreview) return { title: `Vorschau: ${tour.name}`, robots: { index: false } };
+
+  const h = await headers();
+  const host = h.get("x-forwarded-host") ?? h.get("host") ?? "localhost";
+  const protocol = h.get("x-forwarded-proto") ?? "http";
+  const start = tour.scenes.find((s) => s.id === tour.startSceneId);
+  const description = `360°-Rundgang mit ${pluralize(tour.scenes.length, "Szene", "Szenen")}. Im Browser umsehen, ohne App.`;
+  return {
+    metadataBase: new URL(`${protocol}://${host}`),
+    title: tour.name,
+    description,
+    openGraph: {
+      title: tour.name,
+      description,
+      type: "website",
+      locale: "de_DE",
+      siteName: "VR-Rooms",
+      images: start ? [start.panoramaImage.thumbnailUrl] : [],
     },
-  });
+    twitter: { card: "summary_large_image" },
+  };
 }
 
-export default async function PublicTourPage({ params }: Props) {
+export default async function PublicTourPage({ params }: PageProps<"/tour/[slug]">) {
   const { slug } = await params;
-  const tour = await getTourBySlug(slug);
+  const result = await getPublicTour(slug);
+  if (!result) notFound();
 
-  if (!tour || tour.status !== "published") notFound();
-
-  const serialized = serializeTour(tour);
-
+  const { tour, isPreview } = result;
   // Startpanorama schon mit dem HTML anstoßen, statt erst nach Hydration.
   // PSV lädt per fetch() → as:"fetch" + crossOrigin, damit der Preload matcht.
-  const startScene =
-    serialized.scenes.find((s) => s.id === serialized.startSceneId) ?? serialized.scenes[0];
-  if (startScene?.panoramaImage) {
-    preload(startScene.panoramaImage.url, { as: "fetch", crossOrigin: "anonymous" });
-  }
+  const start = tour.scenes.find((s) => s.id === tour.startSceneId);
+  if (start) preload(start.panoramaImage.url, { as: "fetch", crossOrigin: "anonymous" });
 
   return (
-    <div className="h-screen w-full bg-black">
-      <PublicTourViewer tour={serialized} showBranding />
-    </div>
+    <main className="h-dvh w-full">
+      <PublicTourViewer tour={tour} isPreview={isPreview} />
+    </main>
   );
-}
-
-type TourWithScenes = NonNullable<Awaited<ReturnType<typeof getTourBySlug>>>;
-
-function serializeTour(tour: TourWithScenes) {
-  return {
-    id: tour.id,
-    name: tour.name,
-    slug: tour.slug,
-    startSceneId: tour.startSceneId,
-    scenes: tour.scenes.map((s) => ({
-      id: s.id,
-      name: s.name,
-      order: s.order,
-      initialYaw: s.initialYaw ?? 0,
-      initialPitch: s.initialPitch ?? 0,
-      initialZoom: s.initialZoom ?? 50,
-      horizonTilt: s.horizonTilt ?? 0,
-      horizonRoll: s.horizonRoll ?? 0,
-      panoramaImage: s.panoramaImage
-        ? {
-            url: `/api/media/${s.panoramaImage.storageKey}`,
-            thumbnailUrl: `/api/media/${s.panoramaImage.storageKey}`,
-          }
-        : null,
-      hotspots: s.hotspots.map((h) => ({
-        id: h.id,
-        sceneId: h.sceneId,
-        type: h.type,
-        pitch: h.pitch,
-        yaw: h.yaw,
-        label: h.label,
-        iconType: h.iconType ?? "arrow",
-        iconColor: h.iconColor ?? "#ffffff",
-        order: h.order ?? 0,
-        content: h.content,
-      }) as Hotspot),
-    })),
-  };
 }

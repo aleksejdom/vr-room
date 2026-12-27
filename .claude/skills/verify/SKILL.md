@@ -27,13 +27,14 @@ npm run dev   # Next.js auf http://localhost:3000, nutzt .env.local (Remote-Post
 ## Browser-Steuerung
 
 Playwright im Scratchpad installieren (`npm i playwright && npx playwright install chromium`), dann headless Chromium.
-Selektoren: Login `#email`/`#password`, Szenen-Aktionsknöpfe erscheinen erst nach `hover()` über der Szenenzeile
-(`button[title="Horizont-Korrektur öffnen"]`, `"Szene löschen"`), Level-Slider ist `input[type=range]`.
+Selektoren: Login `#email`/`#password`, Szenen-Aktionen im Menü `aria-label="Aktionen für <Szene>"`,
+Horizont-Panel über den Knopf „Horizont“, Regler ist `#level-range`. Hotspots speichern sich ~1 s nach der
+letzten Eingabe selbst; fertig, sobald die Kopfzeile „Gespeichert“ zeigt.
 
 ## Gotchas
 
 - Das Panoramabild ist ein 18-MB-JPG über den `/api/media`-Proxy → Laden dauert ~15–20 s.
-  Warten bis `.psv-loader-container` verschwindet, nicht mit festem Timeout.
+  Warten bis `[role=progressbar][aria-label="Panorama lädt"]` verschwindet, nicht mit festem Timeout.
 - WebGL-Canvas hat kein `preserveDrawingBuffer` — Pixel nur synchron im selben JS-Task auslesen:
   `const r = window.__psv.renderer; r.renderer.render(r.scene, r.camera);` dann sofort `drawImage` auf 2D-Canvas.
 - `window.__psv` (der PSV-Viewer) ist nur im Dev-Modus gesetzt (PanoramaViewer.tsx).

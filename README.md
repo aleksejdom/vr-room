@@ -1,36 +1,37 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# VR-Rooms
 
-## Getting Started
+360°-Rundgänge aus Panoramafotos bauen, per Link teilen und auf Websites einbetten.
+Next.js (App Router), PostgreSQL mit Drizzle, S3-kompatibler Speicher, Photo Sphere Viewer.
 
-First, run the development server:
+## Lokal starten
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+npm ci
+cp .env.example .env.local   # Werte eintragen
+npm run db:push              # Tabellen anlegen
+npm run dev                  # http://localhost:3000
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Vor einem Commit: `npm run typecheck && npm run lint && npm run build`
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Aufbau
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+| Ort | Inhalt |
+| --- | --- |
+| `src/app/(editor)` | Editor einer Tour, bildschirmfüllend |
+| `src/app/(dashboard)` | Projekte und Touren |
+| `src/app/(public)` | Rundgang (`/tour/[slug]`) und Einbettung (`/embed/[slug]`) |
+| `src/lib/actions` | Server-Actions, alle Schreibzugriffe |
+| `src/lib/server` | Zugriffsprüfung (`access.ts`) und Lesezugriffe (`tours.ts`) |
+| `src/lib/validation.ts` | Zod-Schemas für alles, was vom Client kommt |
+| `src/store/editorStore.ts` | Zustand des Editors |
 
-## Learn More
+## Gut zu wissen
 
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+- **Speichern im Editor:** Hotspots sichert `useAutosave` kurz nach der letzten Eingabe. Alles andere
+  (Namen, Reihenfolge, Startansicht, Horizont) speichert sofort über eine eigene Server-Action. Der
+  Editor lädt die Tour nur einmal; spätere Server-Renderings überschreiben seinen Stand nicht.
+- **Neue Server-Action?** Besitz immer über `findOwnedTour` oder `findOwnedScene` prüfen.
+- **Photo Sphere Viewer** ist auf eine exakte Version festgelegt. `PanoramaViewer` ergänzt dessen
+  Shader um die Horizont-Korrektur, das kann bei einem Update brechen.
+- **Tour-Adressen** bleiben nach der ersten Veröffentlichung gleich, auch wenn die Tour umbenannt wird.

@@ -4,11 +4,11 @@ import { DrizzleAdapter } from "@auth/drizzle-adapter";
 import { db } from "@/lib/db";
 import * as schema from "@/lib/db/schema";
 import bcrypt from "bcryptjs";
-import { eq } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import { z } from "zod";
 
 const loginSchema = z.object({
-  email: z.string().email(),
+  email: z.string().trim().toLowerCase().pipe(z.email()),
   password: z.string().min(6),
 });
 
@@ -40,7 +40,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         const { email, password } = parsed.data;
 
         const user = await db.query.users.findFirst({
-          where: eq(schema.users.email, email),
+          where: sql`lower(${schema.users.email}) = ${email}`,
         });
 
         if (!user || !user.passwordHash) return null;

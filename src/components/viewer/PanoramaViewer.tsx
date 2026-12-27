@@ -1,8 +1,10 @@
 "use client";
 
-import { useEffect, useRef, useCallback, forwardRef, useImperativeHandle } from "react";
+import { useEffect, useRef, useState, useCallback, forwardRef, useImperativeHandle } from "react";
+import { RotateCw } from "lucide-react";
 import type { Hotspot } from "@/types/tour";
 import { getHotspotIcon } from "@/lib/hotspot-icons";
+import { cn } from "@/lib/utils";
 
 const RAD_TO_DEG = 180 / Math.PI;
 const DEG_TO_RAD = Math.PI / 180;
@@ -10,10 +12,15 @@ const DEG_TO_RAD = Math.PI / 180;
 export interface PanoramaViewerRef {
   getPosition: () => { yaw: number; pitch: number; zoom: number } | null;
   animateTo: (yaw: number, pitch: number) => Promise<void>;
+  /** Schwenkt hin, ohne den Zoom zu ändern */
+  lookAt: (yaw: number, pitch: number) => void;
+  zoomBy: (delta: number) => void;
 }
 
 interface PanoramaViewerProps {
   imageUrl: string;
+  /** Kleines Vorschaubild, das unscharf steht, bis das Panorama geladen ist */
+  previewUrl?: string;
   hotspots?: Hotspot[];
   selectedHotspotId?: string | null;
   initialYaw?: number;
@@ -27,6 +34,14 @@ interface PanoramaViewerProps {
   onHotspotClick?: (hotspot: Hotspot) => void;
   onSphereClick?: (pitch: number, yaw: number) => void;
   onHotspotMove?: (id: string, pitch: number, yaw: number) => void;
+  onReady?: () => void;
+  /** Automatische Drehung in Umdrehungen pro Minute, 0 = aus */
+  autoRotateSpeed?: number;
+  /**
+   * "page": der Viewer steckt in einer scrollbaren Seite — Mausrad scrollt
+   * weiter, auf Touch-Geräten dreht erst ein zweiter Finger das Panorama.
+   */
+  embedding?: "fullscreen" | "page";
   isEditorMode?: boolean;
   isPlacingHotspot?: boolean;
 }
@@ -35,6 +50,7 @@ export const PanoramaViewer = forwardRef<PanoramaViewerRef, PanoramaViewerProps>
   function PanoramaViewer(
     {
       imageUrl,
+      previewUrl,
       hotspots = [],
       selectedHotspotId = null,
       initialYaw = 0,
@@ -46,6 +62,9 @@ export const PanoramaViewer = forwardRef<PanoramaViewerRef, PanoramaViewerProps>
       onHotspotClick,
       onSphereClick,
       onHotspotMove,
+      onReady,
+      autoRotateSpeed = 0,
+      embedding = "fullscreen",
       isEditorMode = false,
       isPlacingHotspot = false,
     },
@@ -55,10 +74,17 @@ export const PanoramaViewer = forwardRef<PanoramaViewerRef, PanoramaViewerProps>
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const viewerRef        = useRef<any>(null);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const autorotateRef    = useRef<any>(null);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const markersPluginRef = useRef<any>(null);
     // Wendet die Horizont-Korrektur auf den Viewer an (Grad) — wird bei der
     // Viewer-Erstellung gesetzt, sobald THREE geladen ist
     const applyCorrectionRef = useRef<(tiltDeg: number, rollDeg: number) => void>(() => {});
+
+    const [status, setStatus]     = useState<"loading" | "ready" | "error">("loading");
+    const [hasImage, setHasImage] = useState(false);
+    const [progress, setProgress] = useState(0);
+    const [attempt, setAttempt]   = useState(0);
 
     const ignoreNextSelectRef  = useRef(false);
     const transitioningRef     = useRef(false);
@@ -77,6 +103,8 @@ export const PanoramaViewer = forwardRef<PanoramaViewerRef, PanoramaViewerProps>
     const onSphereClickRef     = useRef(onSphereClick);
     const onHotspotMoveRef     = useRef(onHotspotMove);
     const isPlacingHotspotRef  = useRef(isPlacingHotspot);
+    const onReadyRef           = useRef(onReady);
+    const autoRotateSpeedRef   = useRef(autoRotateSpeed);
 
     useEffect(() => { imageUrlRef.current         = imageUrl;         }, [imageUrl]);
     useEffect(() => { hotspotsRef.current         = hotspots;         }, [hotspots]);
@@ -90,6 +118,7 @@ export const PanoramaViewer = forwardRef<PanoramaViewerRef, PanoramaViewerProps>
     useEffect(() => { onSphereClickRef.current    = onSphereClick;    }, [onSphereClick]);
     useEffect(() => { onHotspotMoveRef.current    = onHotspotMove;    }, [onHotspotMove]);
     useEffect(() => { isPlacingHotspotRef.current = isPlacingHotspot; }, [isPlacingHotspot]);
+    useEffect(() => { onReadyRef.current          = onReady;          }, [onReady]);
 
     const buildMarkers = useCallback(
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -104,7 +133,7 @@ export const PanoramaViewer = forwardRef<PanoramaViewerRef, PanoramaViewerProps>
           data: h,
           tooltip:
             h.label && h.type !== "room_label"
-              ? { content: h.label, position: "top center" }
+              ? { content: escapeHtml(h.label), position: "top center" }
               : undefined,
         })),
       []
@@ -144,7 +173,37 @@ export const PanoramaViewer = forwardRef<PanoramaViewerRef, PanoramaViewerProps>
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         }) as any).then?.(() => {}) ?? Promise.resolve();
       },
+      lookAt: (yaw, pitch) => {
+        viewerRef.current?.animate({
+          yaw:   yaw   * DEG_TO_RAD,
+          pitch: pitch * DEG_TO_RAD,
+          speed: 500,
+        });
+      },
+      zoomBy: (delta) => {
+        const v = viewerRef.current;
+        if (!v) return;
+        const zoom = Math.max(0, Math.min(100, v.getZoomLevel() + delta));
+        v.animate({ zoom, speed: 250 });
+      },
     }));
+
+    const startAutorotate = useCallback(() => {
+      const plugin = autorotateRef.current;
+      if (!plugin) return;
+      plugin.setOptions({
+        autorotateSpeed: `${autoRotateSpeedRef.current}rpm`,
+        // Auf Augenhöhe der aktuellen Ansicht bleiben, statt den Blick zu kippen
+        autorotatePitch: viewerRef.current?.getPosition().pitch,
+      });
+      plugin.start();
+    }, []);
+
+    useEffect(() => {
+      autoRotateSpeedRef.current = autoRotateSpeed;
+      if (autoRotateSpeed > 0) startAutorotate();
+      else autorotateRef.current?.stop();
+    }, [autoRotateSpeed, startAutorotate]);
 
     // ── Create viewer ONCE on mount ────────────────────────────────────────
     useEffect(() => {
@@ -155,9 +214,10 @@ export const PanoramaViewer = forwardRef<PanoramaViewerRef, PanoramaViewerProps>
       let removeDragListeners: (() => void) | null = null;
 
       (async () => {
-        const [{ Viewer }, { MarkersPlugin }, THREE] = await Promise.all([
+        const [{ Viewer }, { MarkersPlugin }, { AutorotatePlugin }, THREE] = await Promise.all([
           import("@photo-sphere-viewer/core"),
           import("@photo-sphere-viewer/markers-plugin"),
+          import("@photo-sphere-viewer/autorotate-plugin"),
           import("three"),
         ]);
         await Promise.all([
@@ -178,13 +238,19 @@ export const PanoramaViewer = forwardRef<PanoramaViewerRef, PanoramaViewerProps>
             roll: horizonRollRef.current * DEG_TO_RAD,
           },
           navbar:          false,
-          touchmoveTwoFingers: false,
+          touchmoveTwoFingers: embedding === "page",
+          mousewheel:          embedding !== "page",
           mousewheelCtrlKey:   false,
           loadingTxt:      "",
+          lang: {
+            twoFingers: "Mit zwei Fingern umsehen",
+            loadError:  "Das Panorama konnte nicht geladen werden",
+          },
           plugins: [
             [MarkersPlugin, {
               markers: buildMarkers(hotspotsRef.current, selectedHotspotIdRef.current),
             }],
+            [AutorotatePlugin, { autostartDelay: undefined, autostartOnIdle: false }],
           ],
         });
 
@@ -252,9 +318,23 @@ export const PanoramaViewer = forwardRef<PanoramaViewerRef, PanoramaViewerProps>
         };
         viewer.addEventListener(
           "ready",
-          () => applyCorrectionRef.current(horizonTiltRef.current, horizonRollRef.current),
+          () => {
+            applyCorrectionRef.current(horizonTiltRef.current, horizonRollRef.current);
+            if (autoRotateSpeedRef.current > 0) startAutorotate();
+            onReadyRef.current?.();
+          },
           { once: true }
         );
+        viewer.addEventListener("load-progress", ({ progress: p }) => setProgress(p));
+        viewer.addEventListener("panorama-loaded", () => {
+          setStatus("ready");
+          setHasImage(true);
+        });
+        // Statt der englischen PSV-Fehlermeldung zeigen wir die eigene Anzeige
+        viewer.addEventListener("panorama-error", () => {
+          viewer.hideError();
+          setStatus("error");
+        });
 
         // setPanorama() erzeugt für den Crossfade intern ein zweites,
         // zunächst unsichtbares Mesh (renderer.transition() in
@@ -275,6 +355,7 @@ export const PanoramaViewer = forwardRef<PanoramaViewerRef, PanoramaViewerProps>
           };
         }
 
+        autorotateRef.current = viewer.getPlugin(AutorotatePlugin);
         const markersPlugin = viewer.getPlugin(MarkersPlugin);
         markersPluginRef.current = markersPlugin;
 
@@ -380,6 +461,7 @@ export const PanoramaViewer = forwardRef<PanoramaViewerRef, PanoramaViewerProps>
         viewerRef.current?.destroy();
         viewerRef.current       = null;
         markersPluginRef.current = null;
+        autorotateRef.current    = null;
       };
     }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -393,6 +475,8 @@ export const PanoramaViewer = forwardRef<PanoramaViewerRef, PanoramaViewerProps>
       if (!v) return;
 
       transitioningRef.current = true;
+      setStatus("loading");
+      setProgress(0);
 
       // PSV crossfade: old panorama dissolves into new one simultaneously,
       // new scene starts at the saved viewport position immediately.
@@ -414,18 +498,20 @@ export const PanoramaViewer = forwardRef<PanoramaViewerRef, PanoramaViewerProps>
           roll: horizonRollRef.current * DEG_TO_RAD,
         },
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } as any) as Promise<void>)
-        .then(() => {
-          if (!viewerRef.current) return;
+      } as any) as Promise<boolean>)
+        .then((completed) => {
+          // false: von einem neueren Szenenwechsel abgelöst, der selbst aufräumt
+          if (!viewerRef.current || completed === false) return;
           transitioningRef.current = false;
           // setPanorama erzeugt ein neues Mesh → Shader-Korrektur neu anwenden
           applyCorrectionRef.current(horizonTiltRef.current, horizonRollRef.current);
           rebuildMarkers();
+          if (autoRotateSpeedRef.current > 0) startAutorotate();
         })
         .catch(() => {
           transitioningRef.current = false;
         });
-    }, [imageUrl, rebuildMarkers]);
+    }, [imageUrl, attempt, rebuildMarkers, startAutorotate]);
 
     // ── Horizont-Korrektur live anwenden ───────────────────────────────────
     // Greift bei Auto-Ausrichtung und beim Ziehen des Level-Reglers der
@@ -453,10 +539,10 @@ export const PanoramaViewer = forwardRef<PanoramaViewerRef, PanoramaViewerProps>
 
           const group = new THREE.Group();
           const mat = new THREE.LineBasicMaterial({
-            color: 0x22d3ee, transparent: true, opacity: 0.3, depthTest: false,
+            color: 0xc6e234, transparent: true, opacity: 0.3, depthTest: false,
           });
           const equatorMat = new THREE.LineBasicMaterial({
-            color: 0x22d3ee, transparent: true, opacity: 0.9, depthTest: false,
+            color: 0xc6e234, transparent: true, opacity: 0.9, depthTest: false,
           });
           const R = 8;
           const SEG = 72;
@@ -520,14 +606,62 @@ export const PanoramaViewer = forwardRef<PanoramaViewerRef, PanoramaViewerProps>
     }, [hotspots, selectedHotspotId, rebuildMarkers]);
 
     return (
-      <>
-        <style>{`.psv-loader { display: none !important; }`}</style>
+      <div className="relative h-full w-full overflow-hidden bg-ink">
         <div
           ref={containerRef}
-          className="w-full h-full"
+          className="h-full w-full"
           style={{ cursor: isPlacingHotspot ? "crosshair" : undefined }}
         />
-      </>
+
+        {previewUrl && (
+          <div
+            aria-hidden
+            className={cn(
+              "pointer-events-none absolute inset-0 overflow-hidden transition-opacity duration-500",
+              hasImage && "opacity-0"
+            )}
+          >
+            <div
+              className="absolute -inset-8 bg-cover bg-center blur-lg"
+              style={{ backgroundImage: `url("${previewUrl}")`, backgroundSize: "auto 180%" }}
+            />
+          </div>
+        )}
+
+        {status === "loading" && (
+          <div
+            role="progressbar"
+            aria-label="Panorama lädt"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={progress}
+            className="pointer-events-none absolute inset-x-0 top-0 z-20 h-1 bg-black/20"
+          >
+            <div
+              className="h-full bg-level transition-[width] duration-200"
+              style={{ width: `${Math.max(4, progress)}%` }}
+            />
+          </div>
+        )}
+
+        {status === "error" && (
+          <div className="absolute inset-0 z-20 grid place-items-center bg-ink/80 p-6 text-center text-white">
+            <div className="space-y-3">
+              <p className="text-sm">
+                Das Panorama konnte nicht geladen werden. Prüfe deine Internetverbindung.
+              </p>
+              <button
+                type="button"
+                onClick={() => setAttempt((n) => n + 1)}
+                className="inline-flex h-10 items-center gap-2 rounded-lg bg-white px-4 text-sm font-medium text-ink hover:bg-white/90"
+              >
+                <RotateCw className="size-4" />
+                Erneut laden
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
     );
   }
 );
@@ -540,41 +674,26 @@ function escapeHtml(s: string): string {
     .replace(/"/g, "&quot;");
 }
 
+// Der Wert landet in HTML, deshalb nur echte Hex-Farben durchlassen
+function safeColor(color: string | null | undefined): string {
+  return color && /^#[0-9a-f]{3,8}$/i.test(color) ? color : "#ffffff";
+}
+
+// Styles der Marker: „Panorama-Marker“ in globals.css
 function buildHotspotHtml(h: Hotspot, selected: boolean): string {
-  const color  = h.iconColor ?? "#ffffff";
+  const state = selected ? " is-selected" : "";
+  const style = `color:${safeColor(h.iconColor)}`;
 
   // Räumlichkeit: Text direkt als lesbares Schild rendern statt Icon
   if (h.type === "room_label") {
     const text = escapeHtml(h.content?.text || h.label || "Raum");
-    const selStyle = selected ? "outline:2px dashed #22d3ee;outline-offset:3px;" : "";
-    return `
-      <div style="
-        display:inline-block;cursor:grab;white-space:nowrap;
-        padding:6px 14px;border-radius:9999px;
-        background:rgba(10,12,20,0.55);
-        border:1px solid rgba(255,255,255,0.25);
-        backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
-        color:${color};font-size:14px;font-weight:600;letter-spacing:0.02em;
-        text-shadow:0 1px 3px rgba(0,0,0,0.6);
-        box-shadow:0 2px 10px rgba(0,0,0,0.35);
-        ${selStyle}
-      ">${text}</div>`;
+    return `<div class="pano-label${state}" style="${style}">${text}</div>`;
   }
-  const icon   = getHotspotIcon(h.iconType);
-  const selRing = selected
-    ? `<circle cx="22" cy="22" r="20" stroke="#22d3ee" stroke-width="2.5" fill="none" stroke-dasharray="4 2"/>`
-    : "";
-  // Glyph als verschachteltes 20x20-SVG mittig im 44px-Marker; currentColor
-  // aus der Icon-Definition wird über das color-Attribut aufgelöst.
   return `
-    <div style="width:44px;height:44px;cursor:grab;filter:drop-shadow(0 2px 6px rgba(0,0,0,0.5));">
-      <svg width="44" height="44" viewBox="0 0 44 44" fill="none" xmlns="http://www.w3.org/2000/svg" color="${color}">
-        ${selRing}
-        <circle cx="22" cy="22" r="17" stroke="${color}" stroke-width="2" fill="rgba(0,0,0,0.35)"/>
-        <svg x="12" y="12" width="20" height="20" viewBox="0 0 24 24" fill="none"
-             stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          ${icon.svg}
-        </svg>
+    <div class="pano-marker${state}" style="${style}">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+           stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        ${getHotspotIcon(h.iconType).svg}
       </svg>
     </div>`;
 }

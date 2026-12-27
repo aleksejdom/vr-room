@@ -34,12 +34,12 @@ export const HOTSPOT_ICONS: HotspotIconDef[] = [
   {
     id: "info",
     label: "Info",
-    svg: `<path d="M12 17v-6"/><path d="M12 8h.01"/>`,
+    svg: `<path d="M12 20v-9.5"/><path d="M12 5h.01" stroke-width="3"/>`,
   },
   {
     id: "question",
     label: "Frage",
-    svg: `<path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/>`,
+    svg: `<path d="M8 8a4 4 0 0 1 7.8 1.3c0 2.7-3.8 3.7-3.8 5.7"/><path d="M12 20h.01" stroke-width="3"/>`,
   },
   {
     id: "link",

@@ -1,10 +1,11 @@
 "use client";
 
-import { useEditorStore, useActiveScene, useSelectedHotspot } from "@/store/editorStore";
+import { useRef, useState, type ReactNode } from "react";
+import { ArrowLeft, ImagePlus, Loader2, Trash2, TriangleAlert } from "lucide-react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
 import {
   Select,
   SelectContent,
@@ -12,337 +13,514 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Separator } from "@/components/ui/separator";
-import { Badge } from "@/components/ui/badge";
-import { Crosshair, Plus, Trash2, X, AlertTriangle } from "lucide-react";
-import type { Hotspot, HotspotType } from "@/types/tour";
+import { Textarea } from "@/components/ui/textarea";
 import { HOTSPOT_ICONS } from "@/lib/hotspot-icons";
+import { HOTSPOT_TYPES, hotspotProblem, hotspotTitle } from "@/lib/hotspot-types";
+import { uploadHotspotImage } from "@/lib/upload";
+import { getVideoEmbedUrl, safeHttpUrl, safeImageUrl } from "@/lib/url";
+import { cn } from "@/lib/utils";
+import { useActiveScene, useEditorStore, useSelectedHotspot } from "@/store/editorStore";
+import type { Hotspot, HotspotType } from "@/types/tour";
 
-interface HotspotPanelProps {
-  onCancelPlacing: () => void;
-}
+const COLORS = [
+  { value: "#ffffff", label: "Weiß" },
+  { value: "#c6e234", label: "Gelbgrün" },
+  { value: "#7cc4ff", label: "Hellblau" },
+  { value: "#ffc24b", label: "Gelb" },
+  { value: "#ff8f7a", label: "Koralle" },
+];
 
-export function HotspotPanel({ onCancelPlacing }: HotspotPanelProps) {
-  const {
-    tour, activeSceneId, isPlacingHotspot,
-    newHotspotType, setNewHotspotType,
-    startPlacingHotspot, selectHotspot,
-    updateHotspot, deleteHotspot, selectedHotspotId,
-  } = useEditorStore();
-  const activeScene = useActiveScene();
-  const selectedHotspot = useSelectedHotspot();
+export function HotspotPanel({ onFocus }: { onFocus: (hotspot: Hotspot) => void }) {
+  const scene = useActiveScene();
+  const selected = useSelectedHotspot();
+  const scenes = useEditorStore((s) => s.tour?.scenes) ?? [];
+  const placingType = useEditorStore((s) => s.placingType);
+  const { startPlacing, cancelPlacing, selectHotspot } = useEditorStore.getState();
 
-  if (!activeScene) return null;
+  if (!scene?.panoramaImage) {
+    return (
+      <p className="p-6 text-center text-sm text-muted-foreground text-pretty">
+        Lade ein Panorama hoch, dann kannst du hier Übergänge und Infos hineinsetzen.
+      </p>
+    );
+  }
+  if (selected) return <HotspotEditor key={selected.id} hotspot={selected} />;
 
   return (
-    <div className="flex flex-col h-full">
-      <div className="p-3 border-b">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-          Hotspots
-        </h3>
-      </div>
-
-      {/* Add hotspot section */}
-      <div className="p-3 border-b space-y-2">
-        {isPlacingHotspot ? (
-          <div className="space-y-2">
-            <div className="flex items-center gap-2 p-2 rounded-md bg-amber-50 border border-amber-200">
-              <Crosshair className="h-3 w-3 text-amber-600 animate-pulse flex-shrink-0" />
-              <p className="text-[11px] text-amber-700 flex-1">
-                Klicke in die Szene
-              </p>
-            </div>
-            <Button
-              variant="outline"
-              size="sm"
-              className="w-full h-7 text-xs"
-              onClick={onCancelPlacing}
-            >
-              <X className="h-3 w-3 mr-1" />
-              Abbrechen
-            </Button>
-          </div>
-        ) : (
-          <div className="flex gap-2">
-            <Select
-              value={newHotspotType}
-              onValueChange={(v) => setNewHotspotType(v as HotspotType)}
-            >
-              <SelectTrigger className="h-7 text-xs flex-1">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="scene_link">Szenen-Link</SelectItem>
-                <SelectItem value="info_text">Info-Text</SelectItem>
-                <SelectItem value="url_link">Externer Link</SelectItem>
-                <SelectItem value="video">Video</SelectItem>
-                <SelectItem value="image">Bild</SelectItem>
-                <SelectItem value="room_label">Räumlichkeit</SelectItem>
-              </SelectContent>
-            </Select>
-            <Button
-              size="sm"
-              className="h-7 px-2 text-xs"
-              onClick={startPlacingHotspot}
-              disabled={!activeScene.panoramaImage}
-              title="Hotspot in Szene platzieren"
-            >
-              <Plus className="h-3 w-3" />
-            </Button>
-          </div>
-        )}
-      </div>
-
-      {/* Hotspot list */}
-      <div className="flex-1 overflow-y-auto">
-        {activeScene.hotspots.length === 0 ? (
-          <div className="p-4 text-center">
-            <p className="text-xs text-muted-foreground">
-              Noch keine Hotspots in dieser Szene
-            </p>
-          </div>
-        ) : (
-          <div className="p-2 space-y-1">
-            {activeScene.hotspots.map((h) => (
+    <div className="space-y-5 p-4">
+      <div className="space-y-2.5">
+        <h3 className="text-sm font-semibold">Hotspot setzen</h3>
+        <div className="grid grid-cols-3 gap-2">
+          {(Object.keys(HOTSPOT_TYPES) as HotspotType[]).map((type) => {
+            const { label, icon: Icon } = HOTSPOT_TYPES[type];
+            const active = placingType === type;
+            return (
               <button
-                key={h.id}
-                onClick={() => selectHotspot(h.id === selectedHotspotId ? null : h.id)}
-                className={`w-full text-left p-2 rounded-md border text-xs transition-all ${
-                  selectedHotspot?.id === h.id
-                    ? "border-primary bg-primary/5"
-                    : "border-transparent hover:bg-muted/50"
-                }`}
+                key={type}
+                type="button"
+                aria-pressed={active}
+                onClick={() => (active ? cancelPlacing() : startPlacing(type))}
+                className={cn(
+                  "flex h-18 flex-col items-center justify-center gap-1.5 rounded-lg border text-xs font-medium outline-none focus-visible:ring-3 focus-visible:ring-ring/50",
+                  active ? "border-ink bg-level" : "bg-card hover:border-primary hover:bg-accent"
+                )}
               >
-                <div className="flex items-center justify-between">
-                  <span className="font-medium truncate">
-                    {h.type === "room_label"
-                      ? h.content.text || "Raum"
-                      : h.label || getTypeLabel(h.type)}
-                  </span>
-                  <Badge variant="outline" className="text-[9px] h-4 px-1 shrink-0 ml-1">
-                    {getTypeLabel(h.type)}
-                  </Badge>
-                </div>
-                <p className="text-muted-foreground text-[10px] mt-0.5">
-                  {h.pitch.toFixed(1)}° · {h.yaw.toFixed(1)}°
-                </p>
+                <Icon className="size-5" strokeWidth={1.75} />
+                {label}
               </button>
-            ))}
-          </div>
-        )}
+            );
+          })}
+        </div>
       </div>
 
-      {/* Selected hotspot editor */}
-      {selectedHotspot && activeSceneId && (
-        <>
-          <Separator />
-          <HotspotEditor
-            hotspot={selectedHotspot}
-            scenes={tour?.scenes ?? []}
-            onUpdate={(updates) => updateHotspot(activeSceneId, selectedHotspot.id, updates)}
-            onDelete={() => deleteHotspot(activeSceneId, selectedHotspot.id)}
-          />
-        </>
-      )}
+      <div className="space-y-2.5">
+        <h3 className="text-sm font-semibold">In dieser Szene</h3>
+        {scene.hotspots.length === 0 ? (
+          <p className="text-sm text-muted-foreground text-pretty">
+            Noch keine Hotspots. Setze einen Übergang, damit Besucher in den nächsten Raum kommen.
+          </p>
+        ) : (
+          <ul className="-mx-2">
+            {scene.hotspots.map((h) => {
+              const { label, icon: Icon } = HOTSPOT_TYPES[h.type];
+              const problem = hotspotProblem(h, scenes);
+              return (
+                <li key={h.id}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      selectHotspot(h.id);
+                      onFocus(h);
+                    }}
+                    className="flex min-h-13 w-full items-center gap-3 rounded-lg px-2 py-2 text-left outline-none hover:bg-secondary/70 focus-visible:ring-3 focus-visible:ring-ring/50"
+                  >
+                    <span className="grid size-9 shrink-0 place-items-center rounded-full bg-ink text-white">
+                      <Icon className="size-4" />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm font-medium">
+                        {hotspotTitle(h, scenes)}
+                      </span>
+                      <span
+                        className={cn(
+                          "flex items-center gap-1 text-xs",
+                          problem ? "text-destructive" : "text-muted-foreground"
+                        )}
+                      >
+                        {problem && <TriangleAlert className="size-3" />}
+                        {problem ?? label}
+                      </span>
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
     </div>
   );
 }
 
-function HotspotEditor({
-  hotspot,
-  scenes,
-  onUpdate,
-  onDelete,
-}: {
-  hotspot: Hotspot;
-  scenes: { id: string; name: string }[];
-  onUpdate: (updates: Partial<Hotspot>) => void;
-  onDelete: () => void;
-}) {
+function HotspotEditor({ hotspot }: { hotspot: Hotspot }) {
+  const scenes = useEditorStore((s) => s.tour?.scenes) ?? [];
+  const { updateHotspot, deleteHotspot, addHotspot, selectHotspot } = useEditorStore.getState();
+  const update = (patch: Partial<Hotspot>) => updateHotspot(hotspot.sceneId, hotspot.id, patch);
+  // Immer vom aktuellen Stand ausgehen: ein Bild-Upload kann fertig werden,
+  // nachdem der Hotspot weiterbearbeitet wurde.
+  const latest = () =>
+    useEditorStore
+      .getState()
+      .tour?.scenes.find((s) => s.id === hotspot.sceneId)
+      ?.hotspots.find((h) => h.id === hotspot.id) ?? hotspot;
+  const setContent = (patch: object) =>
+    update({ content: { ...latest().content, ...patch } } as Partial<Hotspot>);
+
+  const remove = () => {
+    const index = scenes
+      .find((s) => s.id === hotspot.sceneId)
+      ?.hotspots.findIndex((h) => h.id === hotspot.id);
+    deleteHotspot(hotspot.sceneId, hotspot.id);
+    toast("Hotspot gelöscht", {
+      action: { label: "Rückgängig", onClick: () => addHotspot(hotspot, index) },
+    });
+  };
+
   return (
-    <div className="p-3 space-y-3 overflow-y-auto max-h-72">
-      <div className="flex items-center justify-between">
-        <span className="text-xs font-semibold">Bearbeiten</span>
-        <Button
-          variant="ghost"
-          size="sm"
-          className="h-6 px-2 text-[10px] text-destructive hover:text-destructive"
-          onClick={onDelete}
-        >
-          <Trash2 className="h-3 w-3 mr-1" />
-          Löschen
+    <div className="space-y-5 p-4">
+      <div className="-mx-2 flex items-center justify-between">
+        <Button variant="ghost" size="sm" onClick={() => selectHotspot(null)}>
+          <ArrowLeft />
+          Alle Hotspots
+        </Button>
+        <Button variant="ghost" size="icon-sm" onClick={remove} aria-label="Hotspot löschen">
+          <Trash2 />
         </Button>
       </div>
+      <h3 className="font-semibold">{HOTSPOT_TYPES[hotspot.type].label}</h3>
+
+      {hotspot.type === "scene_link" && (
+        <TargetScene
+          hotspot={hotspot}
+          scenes={scenes}
+          onChange={(targetSceneId) => setContent({ targetSceneId })}
+        />
+      )}
 
       {hotspot.type === "room_label" ? (
-        <div className="space-y-1">
-          <Label className="text-[11px]">Text (wird direkt angezeigt)</Label>
+        <Field id="hs-text" label="Text auf dem Schild">
           <Input
-            value={hotspot.content.text ?? ""}
-            onChange={(e) =>
-              onUpdate({ content: { text: e.target.value } } as Partial<Hotspot>)
-            }
-            className="h-7 text-xs"
-            placeholder="z.B. Wohnzimmer"
-            autoFocus
+            id="hs-text"
+            value={hotspot.content.text}
+            maxLength={100}
+            placeholder="Wohnzimmer"
+            onChange={(e) => setContent({ text: e.target.value })}
           />
-        </div>
+        </Field>
       ) : (
-        <div className="space-y-1">
-          <Label className="text-[11px]">Label (optional)</Label>
+        <Field id="hs-label" label="Beschriftung beim Überfahren">
           <Input
+            id="hs-label"
             value={hotspot.label ?? ""}
-            onChange={(e) => onUpdate({ label: e.target.value })}
-            className="h-7 text-xs"
-            placeholder="Beschriftung..."
+            maxLength={200}
+            placeholder={hotspot.type === "scene_link" ? "Zur Küche" : "Optional"}
+            onChange={(e) => update({ label: e.target.value })}
           />
-        </div>
+        </Field>
+      )}
+
+      {hotspot.type === "info_text" && (
+        <>
+          <Field id="hs-title" label="Überschrift">
+            <Input
+              id="hs-title"
+              value={hotspot.content.title}
+              maxLength={200}
+              onChange={(e) => setContent({ title: e.target.value })}
+            />
+          </Field>
+          <Field id="hs-desc" label="Text">
+            <Textarea
+              id="hs-desc"
+              value={hotspot.content.description ?? ""}
+              maxLength={5000}
+              rows={4}
+              onChange={(e) => setContent({ description: e.target.value })}
+            />
+          </Field>
+          <ImagePicker
+            label="Bild"
+            images={hotspot.content.imageUrl ? [{ url: hotspot.content.imageUrl }] : []}
+            max={1}
+            sceneId={hotspot.sceneId}
+            onAdd={([url]) => setContent({ imageUrl: url })}
+            onRemove={() => setContent({ imageUrl: "" })}
+          />
+        </>
+      )}
+
+      {hotspot.type === "image" && (
+        <ImagePicker
+          label="Bilder"
+          images={hotspot.content.images}
+          max={20}
+          sceneId={hotspot.sceneId}
+          onAdd={(urls) => {
+            const current = latest();
+            if (current.type !== "image") return;
+            setContent({ images: [...current.content.images, ...urls.map((url) => ({ url }))] });
+          }}
+          onRemove={(i) =>
+            setContent({ images: hotspot.content.images.filter((_, index) => index !== i) })
+          }
+          onCaption={(i, caption) =>
+            setContent({
+              images: hotspot.content.images.map((img, index) =>
+                index === i ? { ...img, caption } : img
+              ),
+            })
+          }
+        />
+      )}
+
+      {hotspot.type === "url_link" && (
+        <Field
+          id="hs-url"
+          label="Webadresse"
+          error={
+            hotspot.content.url && hotspot.content.url !== "https://" && !safeHttpUrl(hotspot.content.url)
+              ? "Das ist keine gültige Webadresse."
+              : null
+          }
+        >
+          <Input
+            id="hs-url"
+            type="url"
+            inputMode="url"
+            value={hotspot.content.url}
+            maxLength={2000}
+            placeholder="www.beispiel.de"
+            onChange={(e) => setContent({ url: e.target.value })}
+          />
+        </Field>
+      )}
+
+      {hotspot.type === "video" && (
+        <Field
+          id="hs-video"
+          label="Video-Adresse"
+          hint={
+            getVideoEmbedUrl(hotspot.content.videoUrl)
+              ? "Video erkannt."
+              : "Link von YouTube oder Vimeo oder direkt zu einer MP4-Datei."
+          }
+          error={
+            hotspot.content.videoUrl && !safeHttpUrl(hotspot.content.videoUrl)
+              ? "Das ist keine gültige Webadresse."
+              : null
+          }
+        >
+          <Input
+            id="hs-video"
+            type="url"
+            inputMode="url"
+            value={hotspot.content.videoUrl}
+            maxLength={2000}
+            onChange={(e) => setContent({ videoUrl: e.target.value })}
+          />
+        </Field>
       )}
 
       {hotspot.type !== "room_label" && (
-      <div className="space-y-1">
-        <Label className="text-[11px]">Icon</Label>
-        <div className="grid grid-cols-6 gap-1">
-          {HOTSPOT_ICONS.map((icon) => {
-            const isSelected = (hotspot.iconType ?? "arrow") === icon.id;
-            return (
+        <fieldset className="space-y-2">
+          <legend className="mb-2 text-sm font-medium">Symbol</legend>
+          <div className="grid grid-cols-6 gap-1.5">
+            {HOTSPOT_ICONS.map((icon) => (
               <button
                 key={icon.id}
                 type="button"
                 title={icon.label}
-                onClick={() => onUpdate({ iconType: icon.id })}
-                className={`flex items-center justify-center h-8 rounded-md border transition-colors ${
-                  isSelected
-                    ? "border-primary bg-primary/10 text-primary"
-                    : "border-border text-muted-foreground hover:bg-muted hover:text-foreground"
-                }`}
+                aria-label={icon.label}
+                aria-pressed={hotspot.iconType === icon.id}
+                onClick={() => update({ iconType: icon.id })}
+                className={cn(
+                  "grid h-11 place-items-center rounded-lg border outline-none focus-visible:ring-3 focus-visible:ring-ring/50",
+                  hotspot.iconType === icon.id
+                    ? "border-ink bg-ink text-white"
+                    : "hover:border-primary hover:bg-accent"
+                )}
               >
                 <svg
-                  width="16"
-                  height="16"
+                  width="20"
+                  height="20"
                   viewBox="0 0 24 24"
                   fill="none"
                   stroke="currentColor"
                   strokeWidth="2"
                   strokeLinecap="round"
                   strokeLinejoin="round"
+                  aria-hidden="true"
                   dangerouslySetInnerHTML={{ __html: icon.svg }}
                 />
               </button>
-            );
-          })}
-        </div>
-      </div>
+            ))}
+          </div>
+        </fieldset>
       )}
 
-      <div className="space-y-1">
-        <Label className="text-[11px]">
-          {hotspot.type === "room_label" ? "Textfarbe" : "Icon-Farbe"}
-        </Label>
+      <fieldset>
+        <legend className="mb-2 text-sm font-medium">Farbe</legend>
         <div className="flex items-center gap-2">
+          {COLORS.map((c) => (
+            <button
+              key={c.value}
+              type="button"
+              title={c.label}
+              aria-label={c.label}
+              aria-pressed={hotspot.iconColor === c.value}
+              onClick={() => update({ iconColor: c.value })}
+              className={cn(
+                "size-9 rounded-full border border-ink/25 outline-offset-2 outline-ink",
+                hotspot.iconColor === c.value && "outline-3"
+              )}
+              style={{ backgroundColor: c.value }}
+            />
+          ))}
           <input
             type="color"
+            aria-label="Eigene Farbe"
+            title="Eigene Farbe"
             value={hotspot.iconColor}
-            onChange={(e) => onUpdate({ iconColor: e.target.value })}
-            className="h-7 w-12 rounded cursor-pointer border"
-          />
-          <span className="text-xs text-muted-foreground">{hotspot.iconColor}</span>
-        </div>
-      </div>
-
-      {hotspot.type === "scene_link" && (
-        <div className="space-y-1">
-          <Label className="text-[11px]">Zielszene</Label>
-          <Select
-            value={hotspot.content.targetSceneId}
-            onValueChange={(v) =>
-              onUpdate({ content: { ...hotspot.content, targetSceneId: v } } as Partial<Hotspot>)
-            }
-          >
-            <SelectTrigger className={`h-7 text-xs ${!hotspot.content.targetSceneId ? "border-amber-400" : ""}`}>
-              <SelectValue placeholder="Szene wählen..." />
-            </SelectTrigger>
-            <SelectContent>
-              {scenes.map((s) => (
-                <SelectItem key={s.id} value={s.id}>
-                  {s.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          {!hotspot.content.targetSceneId && (
-            <p className="text-[10px] text-amber-600 flex items-center gap-1">
-              <AlertTriangle className="h-3 w-3" />
-              Zielszene auswählen, damit der Hotspot navigiert
-            </p>
-          )}
-        </div>
-      )}
-
-      {hotspot.type === "info_text" && (
-        <>
-          <div className="space-y-1">
-            <Label className="text-[11px]">Titel</Label>
-            <Input
-              value={hotspot.content.title}
-              onChange={(e) =>
-                onUpdate({ content: { ...hotspot.content, title: e.target.value } } as Partial<Hotspot>)
-              }
-              className="h-7 text-xs"
-            />
-          </div>
-          <div className="space-y-1">
-            <Label className="text-[11px]">Beschreibung</Label>
-            <Textarea
-              value={hotspot.content.description ?? ""}
-              onChange={(e) =>
-                onUpdate({ content: { ...hotspot.content, description: e.target.value } } as Partial<Hotspot>)
-              }
-              className="text-xs min-h-[60px]"
-            />
-          </div>
-        </>
-      )}
-
-      {hotspot.type === "url_link" && (
-        <div className="space-y-1">
-          <Label className="text-[11px]">URL</Label>
-          <Input
-            value={hotspot.content.url}
-            onChange={(e) =>
-              onUpdate({ content: { ...hotspot.content, url: e.target.value } } as Partial<Hotspot>)
-            }
-            className="h-7 text-xs"
-            placeholder="https://..."
+            onChange={(e) => update({ iconColor: e.target.value })}
+            className="ml-auto h-9 w-12 cursor-pointer rounded-md border border-input bg-card p-1"
           />
         </div>
-      )}
+      </fieldset>
 
-      {hotspot.type === "video" && (
-        <div className="space-y-1">
-          <Label className="text-[11px]">Video-URL (YouTube, Vimeo)</Label>
-          <Input
-            value={hotspot.content.videoUrl}
-            onChange={(e) =>
-              onUpdate({ content: { ...hotspot.content, videoUrl: e.target.value } } as Partial<Hotspot>)
-            }
-            className="h-7 text-xs"
-            placeholder="https://youtube.com/watch?v=..."
-          />
-        </div>
-      )}
+      <p className="border-t pt-4 text-sm text-muted-foreground max-lg:hidden">
+        Zum Verschieben den Hotspot im Bild ziehen.
+      </p>
     </div>
   );
 }
 
-function getTypeLabel(type: string): string {
-  const labels: Record<string, string> = {
-    scene_link: "Szene",
-    info_text: "Info",
-    url_link: "Link",
-    video: "Video",
-    image: "Bild",
-    room_label: "Raum",
+function TargetScene({
+  hotspot,
+  scenes,
+  onChange,
+}: {
+  hotspot: Extract<Hotspot, { type: "scene_link" }>;
+  scenes: { id: string; name: string }[];
+  onChange: (sceneId: string) => void;
+}) {
+  const options = scenes.filter((s) => s.id !== hotspot.sceneId);
+  const target = options.find((s) => s.id === hotspot.content.targetSceneId);
+
+  if (options.length === 0) {
+    return (
+      <p className="rounded-lg bg-accent p-3 text-sm text-accent-foreground">
+        Für einen Übergang brauchst du eine zweite Szene. Füge zuerst ein weiteres Panorama hinzu.
+      </p>
+    );
+  }
+  return (
+    <Field
+      id="hs-target"
+      label="Führt nach"
+      error={target ? null : "Wähle aus, wohin der Übergang führt."}
+    >
+      <Select value={target?.id ?? null} onValueChange={(v) => v && onChange(v)}>
+        <SelectTrigger id="hs-target" className="w-full">
+          <SelectValue>{() => target?.name ?? "Szene wählen"}</SelectValue>
+        </SelectTrigger>
+        <SelectContent>
+          {options.map((s) => (
+            <SelectItem key={s.id} value={s.id}>
+              {s.name}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </Field>
+  );
+}
+
+function ImagePicker({
+  label,
+  images,
+  max,
+  sceneId,
+  onAdd,
+  onRemove,
+  onCaption,
+}: {
+  label: string;
+  images: { url: string; caption?: string }[];
+  max: number;
+  sceneId: string;
+  onAdd: (urls: string[]) => void;
+  onRemove: (index: number) => void;
+  onCaption?: (index: number, caption: string) => void;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [uploading, setUploading] = useState(false);
+
+  const upload = async (files: File[]) => {
+    setUploading(true);
+    const results = await Promise.allSettled(
+      files.slice(0, max - images.length).map((file) => uploadHotspotImage(file, sceneId))
+    );
+    setUploading(false);
+    const urls = results.flatMap((r) => (r.status === "fulfilled" ? [r.value.url] : []));
+    const failed = results.find((r) => r.status === "rejected");
+    if (urls.length > 0) onAdd(urls);
+    if (failed) {
+      toast.error("Bild nicht hochgeladen", { description: (failed.reason as Error).message });
+    }
   };
-  return labels[type] ?? type;
+
+  return (
+    <div className="space-y-2">
+      <p className="text-sm font-medium">{label}</p>
+      {images.map((img, i) => (
+        <div key={`${img.url}-${i}`} className="flex items-center gap-2">
+          {/* eslint-disable-next-line @next/next/no-img-element -- auch fremde Bild-URLs */}
+          <img
+            src={safeImageUrl(img.url) ?? undefined}
+            alt=""
+            className="h-12 w-16 shrink-0 rounded-md bg-secondary object-cover"
+          />
+          {onCaption ? (
+            <Input
+              value={img.caption ?? ""}
+              aria-label={`Bildunterschrift ${i + 1}`}
+              placeholder="Bildunterschrift"
+              maxLength={300}
+              onChange={(e) => onCaption(i, e.target.value)}
+            />
+          ) : (
+            <span className="flex-1" />
+          )}
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            onClick={() => onRemove(i)}
+            aria-label={`Bild ${i + 1} entfernen`}
+          >
+            <Trash2 />
+          </Button>
+        </div>
+      ))}
+      {images.length < max && (
+        <Button
+          variant="outline"
+          className="w-full"
+          disabled={uploading}
+          onClick={() => inputRef.current?.click()}
+        >
+          {uploading ? <Loader2 className="animate-spin" /> : <ImagePlus />}
+          {uploading ? "Lädt hoch" : "Bild hinzufügen"}
+        </Button>
+      )}
+      <input
+        ref={inputRef}
+        type="file"
+        hidden
+        multiple={max > 1}
+        accept="image/jpeg,image/png,image/webp"
+        aria-label={`${label} hochladen`}
+        onChange={(e) => {
+          const files = [...(e.target.files ?? [])];
+          e.target.value = "";
+          if (files.length > 0) void upload(files);
+        }}
+      />
+    </div>
+  );
+}
+
+function Field({
+  id,
+  label,
+  hint,
+  error,
+  children,
+}: {
+  id: string;
+  label: string;
+  hint?: string;
+  error?: string | null;
+  children: ReactNode;
+}) {
+  return (
+    <div className="space-y-2">
+      <Label htmlFor={id}>{label}</Label>
+      {children}
+      {(error || hint) && (
+        <p className={cn("text-sm", error ? "text-destructive" : "text-muted-foreground")}>
+          {error || hint}
+        </p>
+      )}
+    </div>
+  );
 }

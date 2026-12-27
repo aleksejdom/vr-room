@@ -1,171 +1,135 @@
 "use client";
 
-import { useEffect, useRef } from "react";
-import { useEditorStore, useActiveScene } from "@/store/editorStore";
-import { PanoramaViewer, type PanoramaViewerRef } from "@/components/viewer/PanoramaViewer";
-import { SceneList } from "@/components/editor/SceneList";
-import { HotspotPanel } from "@/components/editor/HotspotPanel";
-import { EditorToolbar } from "@/components/editor/EditorToolbar";
-import { ImageUploader } from "@/components/upload/ImageUploader";
-import { EmbedPanel } from "@/components/editor/EmbedPanel";
-import { LevelCorrectionPanel } from "@/components/editor/LevelCorrectionPanel";
-import { confirmPanoramaUpload, updateSceneViewport } from "@/lib/actions/tours";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import type { Tour, HotspotType } from "@/types/tour";
+import { useEffect, useRef, useState } from "react";
+import { Crosshair, Loader2, Ruler, ScanEye, X } from "lucide-react";
 import { toast } from "sonner";
-import { Image, Crosshair, Code, Bookmark, Ruler } from "lucide-react";
+import { EditorToolbar } from "@/components/editor/EditorToolbar";
+import { HotspotPanel } from "@/components/editor/HotspotPanel";
+import { LevelCorrectionPanel } from "@/components/editor/LevelCorrectionPanel";
+import { SceneList } from "@/components/editor/SceneList";
+import { ScenePanel } from "@/components/editor/ScenePanel";
+import { SceneUploadZone } from "@/components/editor/SceneUploadZone";
+import { SharePanel } from "@/components/editor/SharePanel";
+import { PanoramaViewer, type PanoramaViewerRef } from "@/components/viewer/PanoramaViewer";
+import { useAutosave } from "@/hooks/useAutosave";
+import { useSceneUploads } from "@/hooks/useSceneUploads";
+import { updateSceneViewport } from "@/lib/actions/tours";
+import { createHotspot, HOTSPOT_TYPES } from "@/lib/hotspot-types";
+import { cn } from "@/lib/utils";
+import { useActiveScene, useEditorStore, type EditorPanel } from "@/store/editorStore";
+import type { Tour } from "@/types/tour";
+
 const RAD_TO_DEG = 180 / Math.PI;
 
-const DEFAULT_ICON_BY_TYPE: Record<HotspotType, string> = {
-  scene_link: "arrow",
-  info_text: "info",
-  url_link: "link",
-  video: "play",
-  image: "camera",
-  room_label: "arrow", // ungenutzt — Räumlichkeiten rendern Text statt Icon
-};
+const PANELS: { id: EditorPanel; label: string }[] = [
+  { id: "scenes", label: "Szenen" },
+  { id: "hotspots", label: "Hotspots" },
+  { id: "scene", label: "Ansicht" },
+  { id: "share", label: "Teilen" },
+];
 
-function getDefaultContent(type: HotspotType, scenes: { id: string }[], currentSceneId: string) {
-  switch (type) {
-    case "scene_link": {
-      const currentIndex = scenes.findIndex((s) => s.id === currentSceneId);
-      const nextScene =
-        scenes[currentIndex + 1] ?? scenes.find((s) => s.id !== currentSceneId);
-      return { targetSceneId: nextScene?.id ?? "", transitionType: "fade" };
-    }
-    case "info_text":  return { title: "Neue Info", description: "" };
-    case "url_link":   return { url: "https://", openInNewTab: true };
-    case "video":      return { videoUrl: "", autoplay: false };
-    case "image":      return { images: [] };
-    case "room_label": return { text: "Neuer Raum" };
-  }
-}
-
+/**
+ * Der Editor übernimmt die Tour einmal in den Store und führt sie dort weiter.
+ * Spätere Server-Renderings (nach Server-Actions) ändern den Store nicht, sonst
+ * gingen gerade getippte Änderungen verloren.
+ */
 export function TourEditor({ initialTour }: { initialTour: Tour }) {
-  const {
-    tour,
-    setTour,
-    setActiveScene,
-    isPlacingHotspot,
-    cancelPlacingHotspot,
-    newHotspotType,
-    addHotspot,
-    updateHotspot,
-    setScenePanorama,
-    selectedHotspotId,
-    setSceneViewport,
-    isLevelPanelOpen,
-    setLevelPanelOpen,
-  } = useEditorStore();
-  const activeScene = useActiveScene();
-  const viewerRef = useRef<PanoramaViewerRef>(null);
+  const [initial] = useState(initialTour);
+  const isLoaded = useEditorStore((s) => s.tour?.id === initial.id);
 
   useEffect(() => {
-    setTour(initialTour);
-  }, [initialTour, setTour]);
+    useEditorStore.getState().setTour(initial);
+  }, [initial]);
 
-  // Instant hotspot creation on panorama click (Kuula-style)
-  const handleSphereClick = (pitchRad: number, yawRad: number) => {
-    if (!isPlacingHotspot || !activeScene) return;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const content = getDefaultContent(newHotspotType, tour?.scenes ?? [], activeScene.id) as any;
-    addHotspot(activeScene.id, {
-      id: crypto.randomUUID(),
-      sceneId: activeScene.id,
-      type: newHotspotType,
-      pitch: pitchRad * RAD_TO_DEG,
-      yaw: yawRad * RAD_TO_DEG,
-      label: "",
-      iconType: DEFAULT_ICON_BY_TYPE[newHotspotType] ?? "arrow",
-      iconColor: "#ffffff",
-      order: activeScene.hotspots.length,
-      content,
-    });
-  };
-
-  const handleSaveView = async () => {
-    if (!activeScene) return;
-    const pos = viewerRef.current?.getPosition();
-    if (!pos) {
-      toast.error("Viewer lädt noch — bitte kurz warten");
-      return;
-    }
-    try {
-      const result = await updateSceneViewport(activeScene.id, pos.yaw, pos.pitch, pos.zoom);
-      if (result?.error) {
-        toast.error(result.error);
-        return;
-      }
-      // Update store so switching scenes in this session uses the new viewport
-      setSceneViewport(activeScene.id, pos.yaw, pos.pitch, pos.zoom);
-      toast.success(`Startansicht für "${activeScene.name}" gespeichert`);
-    } catch {
-      toast.error("Speichern fehlgeschlagen — Verbindung prüfen");
-    }
-  };
-
-  const handleHotspotMove = (id: string, pitch: number, yaw: number) => {
-    if (!activeScene) return;
-    updateHotspot(activeScene.id, id, { pitch, yaw });
-  };
-
-  const handleUploadComplete = async (result: {
-    url: string;
-    key: string;
-    width: number;
-    height: number;
-    fileSize: number;
-    thumbnailUrl: string;
-  }) => {
-    if (!activeScene) return;
-
-    const res = await confirmPanoramaUpload(
-      activeScene.id,
-      result.key,
-      result.url,
-      result.thumbnailUrl,
-      result.width,
-      result.height,
-      result.fileSize
+  if (!isLoaded) {
+    return (
+      <div className="grid h-dvh place-items-center" role="status">
+        <Loader2 className="size-6 animate-spin text-muted-foreground" />
+        <span className="sr-only">Editor lädt</span>
+      </div>
     );
+  }
+  return <Editor />;
+}
 
-    if (res?.error) {
-      toast.error(res.error);
+function Editor() {
+  const tour = useEditorStore((s) => s.tour)!;
+  const activeScene = useActiveScene();
+  const placingType = useEditorStore((s) => s.placingType);
+  const selectedHotspotId = useEditorStore((s) => s.selectedHotspotId);
+  const isLevelPanelOpen = useEditorStore((s) => s.isLevelPanelOpen);
+  const panel = useEditorStore((s) => s.panel);
+  const {
+    addHotspot,
+    updateHotspot,
+    selectHotspot,
+    cancelPlacing,
+    patchScene,
+    setLevelPanelOpen,
+    setPanel,
+  } = useEditorStore.getState();
+
+  const viewerRef = useRef<PanoramaViewerRef>(null);
+  const flush = useAutosave();
+  const { uploads, addFiles, uploadToScene } = useSceneUploads();
+  const [savingView, setSavingView] = useState(false);
+
+  useEffect(() => {
+    if (!placingType) return;
+    const onKeyDown = (e: KeyboardEvent) => e.key === "Escape" && cancelPlacing();
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [placingType, cancelPlacing]);
+
+  const placeHotspot = (pitch: number, yaw: number) => {
+    if (!placingType || !activeScene) return;
+    addHotspot(createHotspot(placingType, activeScene, tour.scenes, { pitch, yaw }));
+  };
+
+  const placeInCenter = () => {
+    const position = viewerRef.current?.getPosition();
+    if (position) placeHotspot(position.pitch, position.yaw);
+  };
+
+  const saveView = async () => {
+    const view = viewerRef.current?.getPosition();
+    if (!activeScene || !view) return;
+    setSavingView(true);
+    const result = await updateSceneViewport(activeScene.id, view.yaw, view.pitch, view.zoom).catch(
+      () => ({ error: "Verbindung unterbrochen." })
+    );
+    setSavingView(false);
+    if ("error" in result) {
+      toast.error("Startansicht nicht gespeichert", { description: result.error });
       return;
     }
-
-    setScenePanorama(activeScene.id, {
-      ...result,
-      url: `/api/media/${result.key}`,
-      thumbnailUrl: `/api/media/${result.key}`,
-      storageKey: result.key,
+    patchScene(activeScene.id, {
+      initialYaw: view.yaw,
+      initialPitch: view.pitch,
+      initialZoom: view.zoom,
     });
-    toast.success("360°-Bild hochgeladen");
+    toast.success(`„${activeScene.name}“ öffnet jetzt mit dieser Ansicht`);
   };
+
+  const image = activeScene?.panoramaImage;
+  const upload = activeScene && uploads[activeScene.id];
 
   return (
-    <div className="h-screen flex flex-col overflow-hidden">
-      <EditorToolbar />
+    <div className="flex h-dvh flex-col overflow-hidden bg-card">
+      <EditorToolbar flush={flush} />
 
-      <div className="flex-1 flex overflow-hidden">
-        {/* Left: Scene List */}
-        <aside className="w-52 border-r flex flex-col overflow-hidden bg-background">
-          <SceneList />
+      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+        <aside aria-label="Szenen" className="hidden w-72 shrink-0 flex-col border-r lg:flex">
+          <SceneList uploads={uploads} onFiles={addFiles} />
         </aside>
 
-        {/* Center: Viewer */}
-        <main className="flex-1 relative bg-black overflow-hidden">
-          {activeScene?.panoramaImage ? (
+        <main className="relative h-[42dvh] shrink-0 overflow-hidden bg-ink lg:h-auto lg:min-w-0 lg:flex-1">
+          {activeScene && image ? (
             <>
-              {isPlacingHotspot && (
-                <div className="absolute top-3 left-1/2 -translate-x-1/2 z-10 flex items-center gap-2 bg-amber-500 text-white text-xs px-3 py-1.5 rounded-full shadow-lg pointer-events-none">
-                  <Crosshair className="h-3 w-3" />
-                  Klicke auf die Szene um den Hotspot zu platzieren
-                </div>
-              )}
               <PanoramaViewer
                 ref={viewerRef}
-                imageUrl={activeScene.panoramaImage.url}
+                imageUrl={image.url}
+                previewUrl={image.thumbnailUrl}
                 hotspots={activeScene.hotspots}
                 selectedHotspotId={selectedHotspotId}
                 initialYaw={activeScene.initialYaw}
@@ -174,32 +138,69 @@ export function TourEditor({ initialTour }: { initialTour: Tour }) {
                 horizonTilt={activeScene.horizonTilt}
                 horizonRoll={activeScene.horizonRoll}
                 showLevelGrid={isLevelPanelOpen}
-                onHotspotClick={(h) => useEditorStore.getState().selectHotspot(h.id)}
-                onSphereClick={handleSphereClick}
-                onHotspotMove={handleHotspotMove}
+                onHotspotClick={(h) => selectHotspot(h.id)}
+                onSphereClick={(pitch, yaw) => placeHotspot(pitch * RAD_TO_DEG, yaw * RAD_TO_DEG)}
+                onHotspotMove={(id, pitch, yaw) => updateHotspot(activeScene.id, id, { pitch, yaw })}
                 isEditorMode
-                isPlacingHotspot={isPlacingHotspot}
+                isPlacingHotspot={!!placingType}
               />
-              <div className="absolute top-3 right-3 z-10 flex gap-1.5">
-                <button
-                  onClick={() => setLevelPanelOpen(!isLevelPanelOpen)}
-                  className={`flex items-center gap-1.5 text-white text-xs px-2.5 py-1.5 rounded-lg transition-colors backdrop-blur-sm ${
-                    isLevelPanelOpen ? "bg-cyan-500/80 hover:bg-cyan-500" : "bg-black/60 hover:bg-black/80"
-                  }`}
-                  title="Horizont-Korrektur (Level) öffnen"
+
+              {placingType ? (
+                <div
+                  role="status"
+                  className="absolute inset-x-2 top-2 z-10 mx-auto flex w-fit max-w-[calc(100%-1rem)] flex-wrap items-center justify-center gap-x-3 gap-y-1 rounded-lg bg-level py-1.5 pr-1.5 pl-4 text-sm font-medium text-ink shadow-lg"
                 >
-                  <Ruler className="h-3 w-3" />
-                  Horizont
-                </button>
-                <button
-                  onClick={handleSaveView}
-                  className="flex items-center gap-1.5 bg-black/60 hover:bg-black/80 text-white text-xs px-2.5 py-1.5 rounded-lg transition-colors backdrop-blur-sm"
-                  title={`Aktuelle Kameraposition als Startansicht für "${activeScene.name}" speichern`}
-                >
-                  <Bookmark className="h-3 w-3" />
-                  Ansicht speichern · <span className="opacity-70 max-w-[80px] truncate">{activeScene.name}</span>
-                </button>
-              </div>
+                  <span>{HOTSPOT_TYPES[placingType].label}: Klick auf die Stelle im Bild</span>
+                  <span className="flex gap-1">
+                    <button
+                      type="button"
+                      onClick={placeInCenter}
+                      className="flex h-9 items-center gap-1.5 rounded-md bg-ink px-3 text-white"
+                    >
+                      <Crosshair className="size-4" />
+                      In die Bildmitte
+                    </button>
+                    <button
+                      type="button"
+                      onClick={cancelPlacing}
+                      aria-label="Setzen abbrechen"
+                      className="grid size-9 place-items-center rounded-md hover:bg-ink/10"
+                    >
+                      <X className="size-4" />
+                    </button>
+                  </span>
+                </div>
+              ) : (
+                <div className="absolute top-2 right-2 z-10 flex gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setLevelPanelOpen(!isLevelPanelOpen)}
+                    aria-pressed={isLevelPanelOpen}
+                    className={cn(
+                      "flex h-10 items-center gap-2 rounded-lg px-3 text-sm font-medium",
+                      isLevelPanelOpen ? "bg-level text-ink" : "on-pano hover:bg-ink"
+                    )}
+                  >
+                    <Ruler className="size-4" />
+                    Horizont
+                  </button>
+                  <button
+                    type="button"
+                    onClick={saveView}
+                    disabled={savingView}
+                    title="Besucher sehen diese Blickrichtung zuerst, wenn sie die Szene betreten"
+                    className="on-pano flex h-10 items-center gap-2 rounded-lg px-3 text-sm font-medium hover:bg-ink"
+                  >
+                    {savingView ? (
+                      <Loader2 className="size-4 animate-spin" />
+                    ) : (
+                      <ScanEye className="size-4" />
+                    )}
+                    Als Startansicht
+                  </button>
+                </div>
+              )}
+
               {isLevelPanelOpen && (
                 <LevelCorrectionPanel
                   key={activeScene.id}
@@ -208,72 +209,79 @@ export function TourEditor({ initialTour }: { initialTour: Tour }) {
                   onClose={() => setLevelPanelOpen(false)}
                 />
               )}
+              {upload && !upload.error && (
+                <p
+                  role="status"
+                  className="on-pano absolute bottom-3 left-1/2 z-10 flex -translate-x-1/2 items-center gap-2 rounded-lg px-4 py-2 text-sm"
+                >
+                  <Loader2 className="size-4 animate-spin" />
+                  {upload.progress < 100
+                    ? `Neues Bild lädt hoch, ${upload.progress} %`
+                    : "Neues Bild wird aufbereitet"}
+                </p>
+              )}
             </>
           ) : (
-            <div className="absolute inset-0 flex items-center justify-center p-8">
-              <div className="max-w-md w-full space-y-4">
-                <div className="text-center">
-                  <div className="p-3 rounded-full bg-white/5 w-fit mx-auto mb-3">
-                    <Image className="h-8 w-8 text-white/40" />
-                  </div>
-                  <h3 className="text-white/80 font-medium">
-                    {activeScene
-                      ? `360°-Bild für "${activeScene.name}" hochladen`
-                      : "Szene auswählen oder erstellen"}
-                  </h3>
-                  <p className="text-white/40 text-sm mt-1">
-                    Equirectangulares Panorama (2:1) empfohlen
-                  </p>
-                </div>
-                {activeScene && (
-                  <ImageUploader
-                    sceneId={activeScene.id}
-                    onUploadComplete={handleUploadComplete}
-                    className="border-white/20 hover:border-white/40 bg-white/5"
-                  />
-                )}
-              </div>
-            </div>
+            <SceneUploadZone
+              key={activeScene?.id ?? "empty"}
+              title={
+                activeScene ? `Panorama für „${activeScene.name}“` : "Beginne mit deinen Panoramen"
+              }
+              upload={upload}
+              onFiles={addFiles}
+              onRetry={() => activeScene && upload && uploadToScene(activeScene.id, upload.file)}
+            />
           )}
         </main>
 
-        {/* Right: Panels */}
-        <aside className="w-64 border-l flex flex-col overflow-hidden bg-background">
-          <Tabs defaultValue="hotspots" className="flex flex-col h-full">
-            <TabsList className="grid grid-cols-3 mx-2 mt-2 h-7">
-              <TabsTrigger value="hotspots" className="text-[11px] h-6">
-                <Crosshair className="h-3 w-3 mr-1" />
-                Hotspots
-              </TabsTrigger>
-              <TabsTrigger value="upload" className="text-[11px] h-6">
-                <Image className="h-3 w-3 mr-1" />
-                Bild
-              </TabsTrigger>
-              <TabsTrigger value="embed" className="text-[11px] h-6">
-                <Code className="h-3 w-3 mr-1" />
-                Embed
-              </TabsTrigger>
-            </TabsList>
-            <TabsContent value="hotspots" className="flex-1 overflow-hidden mt-0">
-              <HotspotPanel onCancelPlacing={cancelPlacingHotspot} />
-            </TabsContent>
-            <TabsContent value="upload" className="p-3 mt-0">
-              {activeScene ? (
-                <ImageUploader
-                  sceneId={activeScene.id}
-                  onUploadComplete={handleUploadComplete}
-                />
-              ) : (
-                <p className="text-xs text-muted-foreground text-center py-4">
-                  Zuerst eine Szene auswählen
-                </p>
-              )}
-            </TabsContent>
-            <TabsContent value="embed" className="mt-0 flex-1 overflow-auto">
-              <EmbedPanel />
-            </TabsContent>
-          </Tabs>
-        </aside>
+        <section
+          aria-label="Einstellungen"
+          className="flex min-h-0 flex-1 flex-col lg:w-84 lg:flex-none lg:border-l"
+        >
+          <div role="group" aria-label="Bereich" className="flex shrink-0 border-b px-2">
+            {PANELS.map(({ id, label }) => {
+              // Am Desktop steht die Szenenliste links, dort gibt es keinen Tab
+              const selected = panel === id;
+              const fallback = panel === "scenes" && id === "hotspots";
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  aria-pressed={selected || fallback}
+                  onClick={() => setPanel(id)}
+                  className={cn(
+                    "-mb-px h-11 flex-1 border-b-3 border-transparent px-1 text-sm font-medium text-muted-foreground hover:text-foreground",
+                    selected && "border-ink text-foreground",
+                    fallback && "lg:border-ink lg:text-foreground",
+                    id === "scenes" && "lg:hidden"
+                  )}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+
+          {panel === "scenes" && (
+            <div className="flex min-h-0 flex-1 flex-col lg:hidden">
+              <SceneList uploads={uploads} onFiles={addFiles} />
+            </div>
+          )}
+          <div
+            className={cn(
+              "min-h-0 flex-1 overflow-y-auto",
+              panel === "scenes" && "hidden lg:block"
+            )}
+          >
+            {(panel === "hotspots" || panel === "scenes") && (
+              <HotspotPanel onFocus={(h) => viewerRef.current?.lookAt(h.yaw, h.pitch)} />
+            )}
+            {panel === "scene" && (
+              <ScenePanel uploads={uploads} onReplace={uploadToScene} onSaveView={saveView} />
+            )}
+            {panel === "share" && <SharePanel />}
+          </div>
+        </section>
       </div>
     </div>
   );

@@ -1,7 +1,6 @@
-import { getProjects } from "@/lib/actions/projects";
-import { ProjectsClient } from "@/components/projects/ProjectsClient";
+import { redirect } from "next/navigation";
 
-export default async function ProjectsPage() {
-  const projects = await getProjects();
-  return <ProjectsClient projects={projects} />;
+// Übersicht und Projektliste sind eine Seite; alte Lesezeichen funktionieren weiter
+export default function ProjectsPage() {
+  redirect("/dashboard");
 }

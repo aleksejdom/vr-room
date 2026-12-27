@@ -1,235 +1,294 @@
 "use server";
 
-import { db } from "@/lib/db";
-import {
-  tours,
-  scenes,
-  hotspots,
-  panoramaImages,
-  embedSettings,
-  projects,
-  analyticsEvents,
-} from "@/lib/db/schema";
-import { auth } from "@/lib/auth";
-import { eq, and, notInArray, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, max, notInArray, sql } from "drizzle-orm";
+import { nanoid } from "nanoid";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
-import { generateSlug } from "@/lib/utils";
-import { nanoid } from "nanoid";
-import { r2 } from "@/lib/r2";
 import { GetObjectCommand } from "@aws-sdk/client-s3";
+import { db } from "@/lib/db";
+import {
+  analyticsEvents,
+  embedSettings,
+  hotspots,
+  panoramaImages,
+  projects,
+  scenes,
+  tours,
+} from "@/lib/db/schema";
 import { detectHorizon } from "@/lib/horizon";
+import { r2 } from "@/lib/r2";
+import { findOwnedScene, findOwnedTour, requireUserId } from "@/lib/server/access";
+import { mediaUrl, toEditorScene } from "@/lib/server/tours";
+import { generateSlug } from "@/lib/utils";
+import {
+  embedSettingsSchema,
+  nameSchema,
+  sceneHotspotsSchema,
+  uuidSchema,
+  type EmbedSettingsInput,
+} from "@/lib/validation";
 import type { Hotspot } from "@/types/tour";
 
-async function requireAuth() {
-  const session = await auth();
-  if (!session?.user?.id) redirect("/sign-in");
-  return session.user.id;
+const NOT_FOUND = { error: "Nicht gefunden. Lade die Seite neu." };
+const INVALID_NAME = { error: "Bitte gib einen Namen mit höchstens 100 Zeichen ein." };
+const OK = { success: true as const };
+
+/**
+ * Leert den Router-Cache, damit Editor und Übersicht beim nächsten Öffnen den
+ * gespeicherten Stand zeigen. Ein offener Editor behält seinen eigenen Stand:
+ * er übernimmt Server-Daten nur beim ersten Laden einer Tour.
+ */
+function refreshTour(tourId: string) {
+  revalidatePath(`/tours/${tourId}`);
+  revalidatePath("/dashboard");
 }
 
-async function requireTourOwnership(tourId: string, userId: string) {
-  const tour = await db.query.tours.findFirst({
-    where: eq(tours.id, tourId),
-    with: { project: { columns: { ownerId: true } } },
-  });
-  if (!tour || tour.project.ownerId !== userId) return null;
-  return tour;
+async function touchTour(tourId: string) {
+  await db.update(tours).set({ updatedAt: new Date() }).where(eq(tours.id, tourId));
+  refreshTour(tourId);
 }
 
-export async function createTour(projectId: string) {
-  const userId = await requireAuth();
+// ── Touren ──────────────────────────────────────────────────────────────────
+
+export async function createTour(projectId: string, name: string) {
+  const userId = await requireUserId();
+  const parsedName = nameSchema.safeParse(name);
+  if (!parsedName.success) return INVALID_NAME;
+  if (!uuidSchema.safeParse(projectId).success) return NOT_FOUND;
 
   const project = await db.query.projects.findFirst({
     where: and(eq(projects.id, projectId), eq(projects.ownerId, userId)),
+    columns: { id: true },
   });
-  if (!project) return { error: "Projekt nicht gefunden." };
+  if (!project) return NOT_FOUND;
 
-  const tempId = nanoid(8);
-  const name = "Neue Tour";
-  const slug = generateSlug(name, tempId);
-
-  const [tour] = await db
-    .insert(tours)
-    .values({ projectId, name, slug, status: "draft" })
-    .returning();
-
-  await db.insert(embedSettings).values({ tourId: tour.id });
-
-  redirect(`/tours/${tour.id}`);
-}
-
-export async function getTour(tourId: string) {
-  const userId = await requireAuth();
-
-  const tour = await db.query.tours.findFirst({
-    where: eq(tours.id, tourId),
-    with: {
-      project: { columns: { ownerId: true } },
-      scenes: {
-        with: {
-          panoramaImage: true,
-          hotspots: { orderBy: (h, { asc }) => [asc(h.order)] },
-        },
-        orderBy: (s, { asc }) => [asc(s.order)],
-      },
-      embedSettings: true,
-    },
+  const tourId = await db.transaction(async (tx) => {
+    const [tour] = await tx
+      .insert(tours)
+      .values({
+        projectId,
+        name: parsedName.data,
+        slug: generateSlug(parsedName.data, nanoid(8)),
+        status: "draft",
+      })
+      .returning({ id: tours.id });
+    await tx.insert(embedSettings).values({ tourId: tour.id });
+    return tour.id;
   });
 
-  if (!tour || tour.project.ownerId !== userId) return null;
-  return tour;
+  revalidatePath("/dashboard");
+  redirect(`/tours/${tourId}`);
 }
 
 export async function updateTourName(tourId: string, name: string) {
-  const userId = await requireAuth();
-  if (!name.trim()) return { error: "Name darf nicht leer sein." };
+  const userId = await requireUserId();
+  const parsedName = nameSchema.safeParse(name);
+  if (!parsedName.success) return INVALID_NAME;
+  const tour = await findOwnedTour(tourId, userId);
+  if (!tour) return NOT_FOUND;
 
-  const tour = await requireTourOwnership(tourId, userId);
-  if (!tour) return { error: "Nicht gefunden." };
-
-  const slug = generateSlug(name, tourId);
+  // War die Tour schon einmal öffentlich, bleibt ihre Adresse bestehen —
+  // sonst brächen verschickte Links und eingebettete iFrames.
+  const wasPublic = tour.status === "published" || tour.publishedAt !== null;
+  const slug = wasPublic ? tour.slug : generateSlug(parsedName.data, nanoid(8));
   await db
     .update(tours)
-    .set({ name, slug, updatedAt: new Date() })
+    .set({ name: parsedName.data, slug, updatedAt: new Date() })
     .where(eq(tours.id, tourId));
-
-  revalidatePath(`/tours/${tourId}`);
+  refreshTour(tourId);
+  return { ...OK, slug };
 }
 
-export async function publishTour(tourId: string) {
-  const userId = await requireAuth();
-  const tour = await requireTourOwnership(tourId, userId);
-  if (!tour) return { error: "Nicht gefunden." };
+export async function setTourPublished(tourId: string, published: boolean) {
+  const userId = await requireUserId();
+  const tour = await findOwnedTour(tourId, userId);
+  if (!tour) return NOT_FOUND;
+
+  if (published) {
+    const [scene] = await db
+      .select({ id: scenes.id })
+      .from(scenes)
+      .innerJoin(panoramaImages, eq(panoramaImages.sceneId, scenes.id))
+      .where(eq(scenes.tourId, tourId))
+      .limit(1);
+    if (!scene) return { error: "Lade zuerst mindestens ein Panorama hoch." };
+  }
 
   await db
     .update(tours)
-    .set({ status: "published", publishedAt: new Date(), updatedAt: new Date() })
+    .set({
+      status: published ? "published" : "draft",
+      ...(published && { publishedAt: new Date() }),
+      updatedAt: new Date(),
+    })
     .where(eq(tours.id, tourId));
-
-  revalidatePath(`/tours/${tourId}`);
-  return { success: true };
+  refreshTour(tourId);
+  return OK;
 }
 
-export async function unpublishTour(tourId: string) {
-  const userId = await requireAuth();
-  const tour = await requireTourOwnership(tourId, userId);
-  if (!tour) return { error: "Nicht gefunden." };
+export async function deleteTour(tourId: string) {
+  const userId = await requireUserId();
+  if (!(await findOwnedTour(tourId, userId))) return NOT_FOUND;
 
-  await db
-    .update(tours)
-    .set({ status: "draft", updatedAt: new Date() })
-    .where(eq(tours.id, tourId));
-
-  revalidatePath(`/tours/${tourId}`);
+  await db.transaction(async (tx) => {
+    await tx.delete(analyticsEvents).where(eq(analyticsEvents.tourId, tourId));
+    await tx.delete(tours).where(eq(tours.id, tourId));
+  });
+  revalidatePath("/dashboard");
+  return OK;
 }
 
 export async function setStartScene(tourId: string, sceneId: string) {
-  const userId = await requireAuth();
-  const tour = await requireTourOwnership(tourId, userId);
-  if (!tour) return { error: "Nicht gefunden." };
+  const userId = await requireUserId();
+  const scene = await findOwnedScene(sceneId, userId);
+  if (!scene || scene.tourId !== tourId) return NOT_FOUND;
 
   await db
     .update(tours)
     .set({ startSceneId: sceneId, updatedAt: new Date() })
     .where(eq(tours.id, tourId));
-
-  revalidatePath(`/tours/${tourId}`);
+  refreshTour(tourId);
+  return OK;
 }
 
+export async function updateEmbedSettings(tourId: string, input: EmbedSettingsInput) {
+  const userId = await requireUserId();
+  const parsed = embedSettingsSchema.safeParse(input);
+  if (!parsed.success) return { error: parsed.error.issues[0].message };
+  if (!(await findOwnedTour(tourId, userId))) return NOT_FOUND;
+
+  await db
+    .insert(embedSettings)
+    .values({ tourId, ...parsed.data })
+    .onConflictDoUpdate({ target: embedSettings.tourId, set: parsed.data });
+  refreshTour(tourId);
+  return OK;
+}
+
+// ── Szenen ──────────────────────────────────────────────────────────────────
+
 export async function createScene(tourId: string, name: string) {
-  const userId = await requireAuth();
-  const tour = await requireTourOwnership(tourId, userId);
-  if (!tour) return { error: "Nicht gefunden." };
+  const userId = await requireUserId();
+  const parsedName = nameSchema.safeParse(name);
+  if (!parsedName.success) return INVALID_NAME;
+  if (!(await findOwnedTour(tourId, userId))) return NOT_FOUND;
 
-  const existingScenes = await db.query.scenes.findMany({
-    where: eq(scenes.tourId, tourId),
-    columns: { id: true },
-  });
-
+  const [{ last }] = await db
+    .select({ last: max(scenes.order) })
+    .from(scenes)
+    .where(eq(scenes.tourId, tourId));
   const [scene] = await db
     .insert(scenes)
-    .values({ tourId, name, order: existingScenes.length })
+    .values({ tourId, name: parsedName.data, order: last === null ? 0 : last + 1 })
     .returning();
 
-  revalidatePath(`/tours/${tourId}`);
-  return { scene };
+  await touchTour(tourId);
+  return { scene: toEditorScene({ ...scene, panoramaImage: null, hotspots: [] }) };
 }
 
 export async function updateSceneName(sceneId: string, name: string) {
-  const userId = await requireAuth();
+  const userId = await requireUserId();
+  const parsedName = nameSchema.safeParse(name);
+  if (!parsedName.success) return INVALID_NAME;
+  const scene = await findOwnedScene(sceneId, userId);
+  if (!scene) return NOT_FOUND;
 
-  const scene = await db.query.scenes.findFirst({
-    where: eq(scenes.id, sceneId),
-    with: { tour: { with: { project: { columns: { ownerId: true } } } } },
-  });
-  if (!scene || scene.tour.project.ownerId !== userId) {
-    return { error: "Nicht gefunden." };
-  }
-
-  const trimmed = name.trim();
-  if (!trimmed || trimmed.length > 100) {
-    return { error: "Ungültiger Name." };
-  }
-
-  await db.update(scenes).set({ name: trimmed }).where(eq(scenes.id, sceneId));
-
-  revalidatePath(`/tours/${scene.tourId}`);
-  return { success: true };
+  await db.update(scenes).set({ name: parsedName.data }).where(eq(scenes.id, sceneId));
+  await touchTour(scene.tourId);
+  return OK;
 }
 
-export async function deleteScene(tourId: string, sceneId: string) {
-  const userId = await requireAuth();
-  const tour = await requireTourOwnership(tourId, userId);
-  if (!tour) return { error: "Nicht gefunden." };
+export async function deleteScene(sceneId: string) {
+  const userId = await requireUserId();
+  const scene = await findOwnedScene(sceneId, userId);
+  if (!scene) return NOT_FOUND;
 
-  await db.delete(scenes).where(eq(scenes.id, sceneId));
-  revalidatePath(`/tours/${tourId}`);
+  await db.transaction(async (tx) => {
+    // Statistik behalten, aber von der Szene lösen (FK ohne ON DELETE)
+    await tx
+      .update(analyticsEvents)
+      .set({ sceneId: null })
+      .where(eq(analyticsEvents.sceneId, sceneId));
+    // Links aus anderen Szenen liefen sonst ins Leere
+    const siblings = tx
+      .select({ id: scenes.id })
+      .from(scenes)
+      .where(eq(scenes.tourId, scene.tourId));
+    await tx
+      .update(hotspots)
+      .set({ content: { targetSceneId: "", transitionType: "fade" } })
+      .where(
+        and(
+          eq(hotspots.type, "scene_link"),
+          inArray(hotspots.sceneId, siblings),
+          sql`${hotspots.content}->>'targetSceneId' = ${sceneId}`
+        )
+      );
+    await tx
+      .update(tours)
+      .set({ startSceneId: null })
+      .where(and(eq(tours.id, scene.tourId), eq(tours.startSceneId, sceneId)));
+    await tx.delete(scenes).where(eq(scenes.id, sceneId));
+  });
+  await touchTour(scene.tourId);
+  return OK;
 }
 
 export async function updateSceneOrder(tourId: string, orderedIds: string[]) {
-  const userId = await requireAuth();
-  const tour = await requireTourOwnership(tourId, userId);
-  if (!tour) return { error: "Nicht gefunden." };
+  const userId = await requireUserId();
+  if (!uuidSchema.array().max(500).safeParse(orderedIds).success) return NOT_FOUND;
+  if (!(await findOwnedTour(tourId, userId))) return NOT_FOUND;
 
-  await Promise.all(
-    orderedIds.map((id, index) =>
-      db.update(scenes).set({ order: index }).where(eq(scenes.id, id))
-    )
-  );
-
-  revalidatePath(`/tours/${tourId}`);
+  await db.transaction(async (tx) => {
+    for (const [order, id] of orderedIds.entries()) {
+      await tx
+        .update(scenes)
+        .set({ order })
+        .where(and(eq(scenes.id, id), eq(scenes.tourId, tourId)));
+    }
+  });
+  await touchTour(tourId);
+  return OK;
 }
 
 export async function confirmPanoramaUpload(
   sceneId: string,
-  storageKey: string,
-  url: string,
-  thumbnailUrl: string,
-  width: number,
-  height: number,
-  fileSize: number
+  upload: {
+    key: string;
+    thumbnailKey: string | null;
+    width: number;
+    height: number;
+    fileSize: number;
+  }
 ) {
-  const userId = await requireAuth();
+  const userId = await requireUserId();
+  const scene = await findOwnedScene(sceneId, userId);
+  if (!scene) return NOT_FOUND;
 
-  const scene = await db.query.scenes.findFirst({
-    where: eq(scenes.id, sceneId),
-    with: { tour: { with: { project: { columns: { ownerId: true } } } } },
-  });
-
-  if (!scene || scene.tour.project.ownerId !== userId) {
-    return { error: "Nicht gefunden." };
+  // Nur Dateien annehmen, die dieser Nutzer für genau diese Szene hochgeladen hat
+  const prefix = `panoramas/${userId}/${sceneId}/`;
+  const keys = [upload.key, upload.thumbnailKey].filter((k) => k !== null);
+  if (keys.some((k) => typeof k !== "string" || !k.startsWith(prefix) || k.includes(".."))) {
+    return { error: "Der Upload passt nicht zu dieser Szene. Bitte lade das Bild erneut hoch." };
   }
 
+  const values = {
+    storageKey: upload.key,
+    url: mediaUrl(upload.key),
+    thumbnailUrl: mediaUrl(upload.thumbnailKey ?? upload.key),
+    width: Math.round(upload.width),
+    height: Math.round(upload.height),
+    fileSize: Math.round(upload.fileSize),
+  };
   await db
     .insert(panoramaImages)
-    .values({ sceneId, storageKey, url, thumbnailUrl, width, height, fileSize })
+    .values({ sceneId, ...values })
     .onConflictDoUpdate({
       target: panoramaImages.sceneId,
-      set: { storageKey, url, thumbnailUrl, width, height, fileSize, uploadedAt: new Date() },
+      set: { ...values, uploadedAt: new Date() },
     });
-
-  revalidatePath(`/tours/${scene.tourId}`);
-  return { success: true };
+  await touchTour(scene.tourId);
+  return OK;
 }
 
 export async function updateSceneViewport(
@@ -238,27 +297,17 @@ export async function updateSceneViewport(
   pitch: number,
   zoom: number
 ) {
-  const userId = await requireAuth();
-
-  const scene = await db.query.scenes.findFirst({
-    where: eq(scenes.id, sceneId),
-    with: { tour: { with: { project: { columns: { ownerId: true } } } } },
-  });
-
-  if (!scene || scene.tour.project.ownerId !== userId) {
-    return { error: "Nicht gefunden." };
-  }
+  const userId = await requireUserId();
+  if (![yaw, pitch, zoom].every(Number.isFinite)) return { error: "Ungültige Ansicht." };
+  const scene = await findOwnedScene(sceneId, userId);
+  if (!scene) return NOT_FOUND;
 
   await db
     .update(scenes)
     .set({ initialYaw: yaw, initialPitch: pitch, initialZoom: zoom })
     .where(eq(scenes.id, sceneId));
-
-  // Bewusst KEIN revalidatePath auf den Editor: der Router-Refresh würde
-  // setTour(initialTour) auslösen und ungespeicherte Hotspot-Änderungen
-  // verwerfen. Der Editor-Store wird clientseitig aktualisiert; die
-  // öffentliche Tour-Seite rendert dynamisch (force-dynamic).
-  return { success: true };
+  await touchTour(scene.tourId);
+  return OK;
 }
 
 /**
@@ -268,22 +317,10 @@ export async function updateSceneViewport(
  * auf den Horizont nivelliert (initialPitch = 0).
  */
 export async function alignSceneHorizon(sceneId: string) {
-  const userId = await requireAuth();
-
-  const scene = await db.query.scenes.findFirst({
-    where: eq(scenes.id, sceneId),
-    with: {
-      tour: { with: { project: { columns: { ownerId: true } } } },
-      panoramaImage: true,
-    },
-  });
-
-  if (!scene || scene.tour.project.ownerId !== userId) {
-    return { error: "Nicht gefunden." };
-  }
-  if (!scene.panoramaImage) {
-    return { error: "Diese Szene hat noch kein Panorama." };
-  }
+  const userId = await requireUserId();
+  const scene = await findOwnedScene(sceneId, userId);
+  if (!scene) return NOT_FOUND;
+  if (!scene.panoramaImage) return { error: "Diese Szene hat noch kein Panorama." };
 
   let buffer: Buffer;
   try {
@@ -307,10 +344,7 @@ export async function alignSceneHorizon(sceneId: string) {
     return { error: "Bild konnte nicht analysiert werden." };
   }
   if (!detection) {
-    return {
-      error:
-        "Horizont konnte nicht zuverlässig erkannt werden. Die Ansicht kann weiterhin manuell über „Ansicht speichern“ gesetzt werden.",
-    };
+    return { error: "Kein eindeutiger Horizont erkannt. Richte das Bild mit dem Regler aus." };
   }
 
   const round = (v: number) => Math.round(v * 100) / 100;
@@ -325,71 +359,82 @@ export async function alignSceneHorizon(sceneId: string) {
     .update(scenes)
     .set({ initialPitch: pitch, horizonTilt: tilt, horizonRoll: roll })
     .where(eq(scenes.id, sceneId));
-
-  // Wie bei updateSceneViewport bewusst KEIN revalidatePath: der Editor-Store
-  // wird clientseitig aktualisiert, die öffentlichen Seiten rendern dynamisch.
-  return { success: true, pitch, tilt, roll, confidence: detection.confidence };
+  await touchTour(scene.tourId);
+  return { ...OK, pitch, tilt, roll };
 }
 
 /** Persistiert die manuelle Level-Korrektur (Kuula-Stil) einer Szene. */
 export async function updateSceneLevel(sceneId: string, tilt: number, roll: number) {
-  const userId = await requireAuth();
-
-  const scene = await db.query.scenes.findFirst({
-    where: eq(scenes.id, sceneId),
-    with: { tour: { with: { project: { columns: { ownerId: true } } } } },
-  });
-
-  if (!scene || scene.tour.project.ownerId !== userId) {
-    return { error: "Nicht gefunden." };
+  const userId = await requireUserId();
+  if (![tilt, roll].every((v) => Number.isFinite(v) && Math.abs(v) <= 45)) {
+    return { error: "Die Korrektur muss zwischen −45° und 45° liegen." };
   }
-  if (
-    !Number.isFinite(tilt) ||
-    !Number.isFinite(roll) ||
-    Math.abs(tilt) > 45 ||
-    Math.abs(roll) > 45
-  ) {
-    return { error: "Ungültige Korrekturwerte." };
-  }
+  const scene = await findOwnedScene(sceneId, userId);
+  if (!scene) return NOT_FOUND;
 
   await db
     .update(scenes)
     .set({ horizonTilt: tilt, horizonRoll: roll })
     .where(eq(scenes.id, sceneId));
-
-  // Wie bei updateSceneViewport bewusst KEIN revalidatePath
-  return { success: true };
+  await touchTour(scene.tourId);
+  return OK;
 }
 
-export async function saveHotspots(sceneId: string, updatedHotspots: Hotspot[]) {
-  const userId = await requireAuth();
+// ── Hotspots ────────────────────────────────────────────────────────────────
 
-  const scene = await db.query.scenes.findFirst({
-    where: eq(scenes.id, sceneId),
-    with: { tour: { with: { project: { columns: { ownerId: true } } } } },
-  });
-
-  if (!scene || scene.tour.project.ownerId !== userId) {
-    return { error: "Nicht gefunden." };
+/** Speichert die Hotspots der übergebenen Szenen — alles oder nichts. */
+export async function saveHotspots(
+  tourId: string,
+  input: { sceneId: string; hotspots: Hotspot[] }[]
+) {
+  const userId = await requireUserId();
+  const parsed = sceneHotspotsSchema.safeParse(input);
+  if (!parsed.success) {
+    console.error("[saveHotspots] invalid input:", parsed.error.issues.slice(0, 3));
+    return { error: "Ein Hotspot enthält ungültige oder zu lange Angaben." };
   }
+  if (!(await findOwnedTour(tourId, userId))) return NOT_FOUND;
 
-  try {
-    if (updatedHotspots.length > 0) {
-      // Upsert all current hotspots (avoids FK violations from delete-then-insert)
-      await db
+  const sceneIds = parsed.data.map((s) => s.sceneId);
+  if (sceneIds.length === 0) return OK;
+  const owned = await db
+    .select({ id: scenes.id })
+    .from(scenes)
+    .where(and(eq(scenes.tourId, tourId), inArray(scenes.id, sceneIds)));
+  const ownedIds = new Set(owned.map((s) => s.id));
+
+  await db.transaction(async (tx) => {
+    for (const { sceneId, hotspots: next } of parsed.data) {
+      // Szene wurde inzwischen gelöscht (z. B. in einem anderen Tab)
+      if (!ownedIds.has(sceneId)) continue;
+
+      await tx.delete(hotspots).where(
+        and(
+          eq(hotspots.sceneId, sceneId),
+          next.length > 0
+            ? notInArray(
+                hotspots.id,
+                next.map((h) => h.id)
+              )
+            : undefined
+        )
+      );
+      if (next.length === 0) continue;
+
+      await tx
         .insert(hotspots)
         .values(
-          updatedHotspots.map((h, i) => ({
+          next.map((h, order) => ({
             id: h.id,
             sceneId,
             type: h.type,
             pitch: h.pitch,
             yaw: h.yaw,
-            label: h.label ?? null,
-            iconType: h.iconType ?? "arrow",
-            iconColor: h.iconColor ?? "#ffffff",
+            label: h.label || null,
+            iconType: h.iconType,
+            iconColor: h.iconColor,
             content: h.content,
-            order: i,
+            order,
           }))
         )
         .onConflictDoUpdate({
@@ -403,45 +448,11 @@ export async function saveHotspots(sceneId: string, updatedHotspots: Hotspot[]) 
             content: sql`excluded.content`,
             order: sql`excluded.order`,
           },
+          // IDs kommen vom Client: nie Hotspots fremder Szenen überschreiben
+          setWhere: eq(hotspots.sceneId, sceneId),
         });
-
-      // Delete hotspots that were removed from this scene
-      const currentIds = updatedHotspots.map((h) => h.id);
-      const removed = await db
-        .select({ id: hotspots.id })
-        .from(hotspots)
-        .where(and(eq(hotspots.sceneId, sceneId), notInArray(hotspots.id, currentIds)));
-      if (removed.length > 0) {
-        const removedIds = removed.map((r) => r.id);
-        // Null out analytics references before deleting to avoid FK violation
-        await db
-          .update(analyticsEvents)
-          .set({ hotspotId: null })
-          .where(inArray(analyticsEvents.hotspotId, removedIds));
-        await db
-          .delete(hotspots)
-          .where(inArray(hotspots.id, removedIds));
-      }
-    } else {
-      // All hotspots removed for this scene — null out analytics first
-      const existing = await db
-        .select({ id: hotspots.id })
-        .from(hotspots)
-        .where(eq(hotspots.sceneId, sceneId));
-      if (existing.length > 0) {
-        await db
-          .update(analyticsEvents)
-          .set({ hotspotId: null })
-          .where(inArray(analyticsEvents.hotspotId, existing.map((r) => r.id)));
-        await db.delete(hotspots).where(eq(hotspots.sceneId, sceneId));
-      }
     }
-
-    revalidatePath(`/tours/${scene.tourId}`);
-    return { success: true };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    console.error("[saveHotspots] error:", message);
-    return { error: message };
-  }
+  });
+  await touchTour(tourId);
+  return OK;
 }
